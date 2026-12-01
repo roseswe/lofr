@@ -81,7 +81,7 @@ PLATFORMS  = linux/amd64 linux/386 darwin/amd64 darwin/arm64 windows/amd64 windo
 OUTPUT_DIR = build
 
 .PHONY: help all clean tidy distclean install sha256sum checksums fmt vet test pdf \
-        bump settag pushtag release commit signoff $(PLATFORMS)
+        bump settag pushtag push release commit signoff $(PLATFORMS)
 
 # Default target: show help. Use `make all` for a full cross-build.
 help: ## Show this help screen
@@ -269,6 +269,11 @@ pushtag: ## Push branch HEAD and $(TAG) to $(GIT_REMOTE) (skips if already there
 	echo "[Info] Pushing $$tag to $(GIT_REMOTE)..."; \
 	git push $(GIT_REMOTE) "$$tag"; \
 	echo "[Info] Pushed $$tag -- tag-triggered CI build should start"
+
+push: ## Push current branch HEAD to $(GIT_REMOTE)
+	@set -e; \
+	echo "[Info] Pushing branch HEAD to $(GIT_REMOTE)..."; \
+	git push $(GIT_REMOTE) HEAD
 
 release: ## Run tests, tag HEAD, and push sequentially (safe even with -j)
 	$(MAKE) test
