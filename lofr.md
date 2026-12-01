@@ -1,4 +1,4 @@
-# lofr - A LibreOffice Consolidation and Conversion Tool
+# lofr - A LibreOffice Font Consolidation and Conversion Tool
 
 lofr = LibreOffice Font Remover
 
@@ -310,7 +310,7 @@ After cleaning up the document (`lofr -s --fix Cluster+Multipath_Timings.odp`), 
 
 ```text
 $ lofr -s --dry Cluster+Multipath_Timings.odp
-[!] ℹ️  📄 Starting LibreOffice Font Replacement Utility 
+[!] ℹ️  📄 Starting LibreOffice Font Replacement Utility
 [!] ℹ️  Found external configuration file '/home/ralph/src/go/lofr/suse.ini'. Loading custom settings...
 [!] ℹ️  🧹 MS Purge Mode (--ms) ACTIVE: MS Office fonts, PUA bullets, RSIDs, Normal.dotm links & embedded Fonts/* blobs will be purged.
 [!] ℹ️  Found 1 LibreOffice document(s) to process.
