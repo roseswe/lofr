@@ -6,3 +6,9 @@ lofr.pdf
 m
 m.bat
 build/
+
+**/CVS/
+*.bak
+*.tmp
+*.orig
+coverage.out
