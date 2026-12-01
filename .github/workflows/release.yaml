@@ -1,0 +1,65 @@
+# .github/workflows/release.yml
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Install verinc
+        run: go install github.com/roseswe/verinc@latest
+
+      - name: Verify tag matches lofr.go source version
+        run: |
+          SRC_VER="$(verinc -g lofr.go)"
+          EXPECTED_TAG="v${SRC_VER}"
+          echo "Git tag:        ${GITHUB_REF_NAME}"
+          echo "Source version: ${EXPECTED_TAG}"
+          if [ "${GITHUB_REF_NAME}" != "${EXPECTED_TAG}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match lofr.go version ${EXPECTED_TAG}"
+            exit 1
+          fi
+
+      - name: Run test suite before building artifacts
+        run: go test -v -race ./...
+
+      - name: Cross-compile all platforms via Makefile
+        run: make -j"$(nproc)" all
+
+      - name: Package default lofr.ini & generate SHA256SUMS
+        run: |
+          ./build/lofr-linux-amd64 --writeini
+          mv lofr.ini build/lofr.ini
+          cd build
+          sha256sum lofr-* lofr.ini > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create GitHub Release & upload binaries
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            build/lofr-*
+            build/lofr.ini
+            build/SHA256SUMS
