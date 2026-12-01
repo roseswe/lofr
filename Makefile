@@ -1,6 +1,6 @@
 # Generic Linux Makefile for building GO programs for multiple platforms
-# @(#) $Id: Makefile,v 1.9 2026/12/01 15:05:00 ralph Exp $
-# Loc: $Header: /home/cvs/src/go/lofr/Makefile,v 1.9 2026/12/01 15:05:00 ralph Exp $
+# @(#) $Id: Makefile,v 1.2 2026/12/01 14:23:51 ralph Exp $
+# Loc: $Header: /home/cvs/src/go/lofr/Makefile,v 1.2 2026/12/01 14:23:51 ralph Exp $
 #
 # Parallelism: every platform target is independent -- each writes its own
 # file under $(OUTPUT_DIR), and $(OUTPUT_DIR) is an order-only prerequisite
@@ -85,7 +85,7 @@ OUTPUT_DIR = build
 
 # Default target: show help. Use `make all` for a full cross-build.
 help: ## Show this help screen
-	@echo '$(PROGRAM) - build helpers @(#) $$Id: Makefile,v 1.9 2026/12/01 15:05:00 ralph Exp $$'
+	@echo '$(PROGRAM) - build helpers @(#) $$Id: Makefile,v 1.2 2026/12/01 14:23:51 ralph Exp $$'
 	@echo "Commit:         $(COMMIT_ID)"
 	@echo "Latest Git tag: $(VERSION)"
 	@echo "Source version: $(SRC_VERSION) ($(PROGRAM).go -> $(TAG))"
