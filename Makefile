@@ -180,6 +180,9 @@ commit: ## Commit all changes with Signed-off-by (MSG="..." required)
 	git commit -s -m "$(MSG)"; \
 	echo "[Info] Committed with Signed-off-by: $(GIT_NAME) <$(GIT_EMAIL)>"
 
+###################  NOTE  ###############################
+## gh release delete-asset v1.0.4 lofr.ini -y
+
 # ENH: Retroactively sign off HEAD. Refuses to run if HEAD is already tagged
 # (amending would orphan the tag) and skips silently if already signed off.
 signoff: ## Add Signed-off-by to the last commit (HEAD only)
@@ -304,4 +307,3 @@ test: ## Run go test
 pdf: $(PROGRAM).md ## Generate PDF from $(PROGRAM).md
 	@echo "[Info] Generating PDF documentation..."
 	markdown2pdf -r $(PROGRAM).md || echo "[!!] markdown2pdf not available"
-	

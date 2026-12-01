@@ -46,12 +46,10 @@ jobs:
       - name: Cross-compile all platforms via Makefile
         run: make -j"$(nproc)" all
 
-      - name: Package default lofr.ini & generate SHA256SUMS
+      - name: Generate SHA256SUMS
         run: |
-          ./build/lofr-linux-amd64 --writeini
-          mv lofr.ini build/lofr.ini
           cd build
-          sha256sum lofr-* lofr.ini > SHA256SUMS
+          sha256sum lofr-* > SHA256SUMS
           cat SHA256SUMS
 
       - name: Create GitHub Release & upload binaries
@@ -61,5 +59,6 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             build/lofr-*
-            build/lofr.ini
             build/SHA256SUMS
+
+            
