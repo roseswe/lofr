@@ -2152,7 +2152,7 @@ func fnFormatVersionInfo() string {
 	return fmt.Sprintf("\nBuild target:    [%s.%s (%s.%s)]\nBuild ID:        [%s]\nGithub Version:  [%s]\n",
 		runtime.GOOS, runtime.GOARCH, runtime.Compiler, runtime.Version(),
 		gszAppVersion,
-		"1.0.5",  	// _VERSIONSNUMBER_   for verinc & Makefile
+		"1.0.6",  	// _VERSIONSNUMBER_   for verinc & Makefile
 	)
 } // end:fnFormatVersionInfo
 
