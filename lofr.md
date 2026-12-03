@@ -345,5 +345,18 @@ Maybe one of the following items are worth to implement?
   - [ ] MacOS:  ~/Library/Application Support/LibreOffice/4/user/config/
   - WARNING: Complex default paths for different distros and how to replace a color correctly?
 
+## More areas to care about
 
+The `libpng` warnings and errors printed during headless LibreOffice PDF conversion come from LibreOffice's internal C++ image decoder (`stderr`) when unpacking legacy `.odp` or `.odt` files, and they have **zero negative impact** on the resulting PDFs.
+
+### Root Causes
+
+* **`libpng warning: iCCP: known incorrect sRGB profile` / `too many profiles`:** Older PNG images embedded in your presentations—typically exported years ago from older versions of GIMP, Photoshop, or PowerPoint—contain a non-standard ICC color profile chunk (most famously an outdated HP/Microsoft sRGB profile). Modern `libpng` versions strictly validate ICC headers, flag the broken profile on `stderr`, ignore it, and cleanly fall back to standard sRGB rendering.
+* **`libpng error: Stream read: no data read from the stream.`:** OpenDocument files (`.odp`, `.odt`) are ZIP archives storing media under `Pictures/`. Decks that have been edited, migrated, or converted across multiple presentation suites over the years often retain zero-byte image placeholders, stale thumbnail streams, or mislabeled XML media references. When LibreOffice passes these empty streams to `libpng`, `libpng` reports 0 bytes read, LibreOffice skips the empty object, and the export continues normally.
+
+### How to Handle It
+
+* **Filter in build scripts (recommended):** Avoid blind `2>/dev/null` redirection so genuine LibreOffice crashes remain visible. Instead, capture output to a temporary log file, print the full log only on a non-zero exit code, and filter out benign lines via `grep -vE '^libpng (warning|error):'`.
+* **Permanent cleanup inside `.odp` files (optional):** If you ever want to sanitize a presentation permanently, unzip the `.odp` into a temporary folder, strip corrupt color profiles and metadata from `Pictures/*.png` using ImageMagick (`mogrify -strip Pictures/*.png`) or `optipng`, remove any 0-byte files, and re-pack the archive.
+  
 // end of document //
