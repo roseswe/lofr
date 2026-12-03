@@ -1,5 +1,5 @@
 /*
- * $Header: /home/cvs/src/go/lofr/lofr.go,v 1.16 2026/12/01 12:05:05 ralph Exp $
+ * $Header: /home/cvs/src/go/lofr/lofr.go,v 1.17 2026/12/02 20:04:28 ralph Exp $
  * -----------------------------------------------------------------------------
  * Go (Golang) program with English output. It must run on Linux, macOS,
  * ARM, and Windows 32/64-bit architectures without external C CGO dependencies.
@@ -76,8 +76,8 @@ import (
 
 // Global Constants & Versioning (Hungarian 'g' prefix for global scope)
 const (
-	// Version comes from CVS $Id: lofr.go,v 1.16 2026/12/01 12:05:05 ralph Exp $ keyword; keep untouched inside program logic
-	gszAppVersion          string = "@(#) $Id: lofr.go,v 1.16 2026/12/01 12:05:05 ralph Exp $"
+	// Version comes from CVS $Id: lofr.go,v 1.17 2026/12/02 20:04:28 ralph Exp $ keyword; keep untouched inside program logic
+	gszAppVersion          string = "@(#) $Id: lofr.go,v 1.17 2026/12/02 20:04:28 ralph Exp $"
 	gszDefaultIniFilename  string = "lofr.ini"
 	gszSuseIniFilename     string = "suse.ini"
 	gszUntrustedSymlinkMsg string = "refusing to follow a symlink owned by an untrusted user"
@@ -140,7 +140,7 @@ type stUiGlyphs struct {
 } // end:stUiGlyphs
 
 // Default template for 'lofr.ini' (includes Office 365 Cloud, CJK & legacy aliases)
-const gszDefaultIniContent string = `; @(#) $Id: lofr.go,v 1.16 2026/12/01 12:05:05 ralph Exp $
+const gszDefaultIniContent string = `; @(#) $Id: lofr.go,v 1.17 2026/12/02 20:04:28 ralph Exp $
 ; ===============================================================================
 ; SUSE Font Replacements Matrix
 ; ===============================================================================

@@ -1,8 +1,8 @@
 # lofr - A LibreOffice Font Consolidation and Conversion Tool
 
-lofr = LibreOffice Font Remover
+**lofr** = LibreOffice Font Remover
 
-Written for Hackweek 26 [Hackweek lofr description](https://hackweek.opensuse.org/26/projects/older-libreoffice-slide-consolidation-for-sles16)
+Written for Hackweek 26 [-> Hackweek lofr description](https://hackweek.opensuse.org/26/projects/older-libreoffice-slide-consolidation-for-sles16)
 
 Consolidating and modernizing legacy LibreOffice consulting slides (SLES 11/12/15) for SLES 16, alongside a CLI tool (`lofr`) to automate font replacement, Microsoft remnants remover and format conversion.
 
@@ -10,12 +10,12 @@ Consolidating and modernizing legacy LibreOffice consulting slides (SLES 11/12/1
 
 ## Prerequisites & Resources
 
-- **Go** `1.26+`
+- **Go** `1.25+` (developed with 1.27.x)
 - **LibreOffice**
 
 ## LibreOffice Font Replacer (`lofr`) — User Guide
 
-`lofr` is a high-performance cross-platform command-line utility designed to inspect, audit, and batch-replace embedded font declarations directly within LibreOffice and OpenOffice documents (`.odt`, `.ods`, `.odp`, `.odg`, `.ott`, `.ots`, `.otp`) across Linux, macOS, and Windows.
+`lofr` is a high-performance cross-platform command-line utility designed to inspect, audit, and recursivly batch-replace embedded font declarations directly within LibreOffice and OpenOffice documents (`.odt`, `.ods`, `.odp`, `.odg`, `.ott`, `.ots`, `.otp`) across Linux, macOS, and Windows.
 
 It operates directly on the underlying OpenDocument XML structure (`content.xml`, `styles.xml`, `meta.xml`, `settings.xml`), modifying font declarations while keeping slide graphics, layout frames, textboxes, and standard OpenDocument headers intact.
 
@@ -23,7 +23,7 @@ It operates directly on the underlying OpenDocument XML structure (`content.xml`
 
 * **Direct ODF Editing**: Modifies document XML internal font references without distorting textbox positioning or slide layouts, while preserving valid OpenDocument archive headers so LibreOffice opens every updated file cleanly without repair prompts.
 * **Automatic Safety Backups**: Automatically creates `.bak` copies of target files prior to performing replacements (can be disabled via `-n` / `--nobackup` / `--no-backup`).
-* **Macro-Driven Configuration**: Uses `lofr.ini` (or `suse.ini`) with dynamic variables (`$MasterProp`, `$MasterNonProp`, `$MasterEmoji`) for centralized brand typography control.
+* **Macro-Driven Configuration**: Uses `lofr.ini` (or `suse.ini`) with dynamic variables (`$MasterProp`, `$MasterNonProp`, `$MasterEmoji`) or hardcoded fonts for centralized brand typography control.
 * **Deep Microsoft Office & Office 365 Purge (`-m`, `--ms`)**:
   * **Office 365 & Legacy Font Cleanup**: Replaces classic MS Office fonts (`Calibri`, `Segoe UI`, `Tahoma`, `Consolas`, `Cambria`) as well as modern Office 365 Cloud defaults (`Aptos`, `Bierstadt`, `Grandview`, `Seaford`, `Skeena`, `Tenorite`, `Sitka`, `Cascadia Code`, `Segoe Fluent Icons`, `Meiryo`, `Yu Gothic`, `Malgun Gothic`) and theme placeholders (`+mn-lt`, `+mn-ea`, `+mj-*`).
   * **Wingdings & Symbol Bullet Repair**: Automatically converts Microsoft Private Use Area bullet and icon characters (such as `Wingdings`, `Webdings`, and `Symbol` bullets, squares, arrows, and checkmarks) into standard Unicode symbols (`•`, `▪`, `➔`, `✓`) so slide bullets never turn into empty boxes (`□`) after font replacement.
@@ -48,7 +48,7 @@ It operates directly on the underlying OpenDocument XML structure (`content.xml`
 lofr [OPTIONS] [FILE_OR_DIRECTORY_PATH...]
 ```
 
-If no directory or file path is specified, `lofr` automatically scans the current working directory recursively for supported OpenDocument files. Multiple files and directories can be passed in a single run.
+If no directory or file path is specified, `lofr` automatically scans the current working directory **recursively** for supported OpenDocument files. Multiple files and directories can be passed in a single run.
 
 > [!IMPORTANT]
 > `--dry` and `--fix` are mutually exclusive modes and cannot be used simultaneously. Run without either flag to simply list detected fonts and embedded font files, use `--dry` to preview planned replacements, and use `--fix` when you are ready to update your documents.
@@ -69,6 +69,17 @@ If no directory or file path is specified, `lofr` automatically scans the curren
 |  | `--dry` | **Dry-Run Mode**: Audits documents and displays projected font replacements and embedded font cleanup without altering any files on disk. |
 |  | `--fix` | **Fix Mode**: Permanently applies font replacements and selected cleanups inside target document archives. |
 
+### Advanced Command Line Examples
+
+Pre run analysis for enhancing the .ini file...
+
+```bash
+lofr --dry -m  -s|grep -E "File: |No replacement"|grep -v SUSE
+
+## not perfect....
+lofr --dry -m  -s|grep -A2 -E  " File: |Projected MS Office Artifacts"
+
+```
 ---
 
 ## Configuration (`lofr.ini`) & Search Order
@@ -91,7 +102,7 @@ flowchart TD
 ```
 
 > [!TIP]
-> Placing `lofr.ini` or `suse.ini` right next to your `lofr` binary (for example in `~/bin/` on Linux/macOS or `C:\tools\` on Windows) allows you to run `lofr` or `lofr -s` from any folder on your system while sharing one central configuration file.
+> Placing `lofr.ini` or `suse.ini` right next to your `lofr` binary (for example in `~/bin/` on Linux/macOS or `C:\tools\` on Windows) allows you to run `lofr` or `lofr -s` from any folder on your system while sharing one central configuration file. Ready to use .ini files are provided.
 
 You can generate a customizable `lofr.ini` template in your current working directory at any time by running:
 
@@ -323,3 +334,16 @@ $ lofr -s --dry Cluster+Multipath_Timings.odp
 [!] ℹ️
 ✨ Execution complete. Successfully processed 1 file(s). Errors: 0
 ```
+
+## Wishlist, Open, Todos etc.
+
+Maybe one of the following items are worth to implement?
+
+- [ ] Color replacer. Consolidate various colors to a standard .soc color table
+  - [ ] SUSE:  -> ~/.config/libreoffice/4/user/config/SUSE.soc
+  - [ ] Windows: %APPDATA%\LibreOffice\4\user\config\
+  - [ ] MacOS:  ~/Library/Application Support/LibreOffice/4/user/config/
+  - WARNING: Complex default paths for different distros and how to replace a color correctly?
+
+
+// end of document //
