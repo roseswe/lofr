@@ -1,12 +1,12 @@
 # Generic Linux Makefile for building GO programs for multiple platforms
-# @(#) $Id: Makefile,v 1.3 2026/12/02 20:04:28 ralph Exp $
-# Loc: $Header: /home/cvs/src/go/lofr/Makefile,v 1.3 2026/12/02 20:04:28 ralph Exp $
+# @(#) $Id: Makefile,v 1.4 2026/12/03 16:27:10 ralph Exp $
+# Loc: $Header: /home/cvs/src/go/lofr/Makefile,v 1.4 2026/12/03 16:27:10 ralph Exp $
 #
 # Parallelism: every platform target is independent -- each writes its own
 # file under $(OUTPUT_DIR), and $(OUTPUT_DIR) is an order-only prerequisite
 # created once before any build starts. So `make -j` is safe and scales
 # near-linearly: `make -j$(nproc)` builds all 8 platforms in roughly the
-# time of the slowest single one. `release` invokes test, settag, and pushtag
+# time of the slowest single one. `release` invokes check, settag, and pushtag
 # sequentially via sub-makes so `-j` cannot race them.
 #
 # DCO / Signed-off-by: `make commit`, `make bump`, and `make signoff` add the
@@ -80,12 +80,12 @@ export GOARM
 PLATFORMS  = linux/amd64 linux/386 darwin/amd64 darwin/arm64 windows/amd64 windows/386 linux/arm64 linux/arm
 OUTPUT_DIR = build
 
-.PHONY: help all clean tidy distclean install sha256sum checksums fmt vet test pdf \
+.PHONY: help all clean tidy distclean install sha256sum checksums fmt vet test check pdf \
         bump settag pushtag push release commit signoff $(PLATFORMS)
 
 # Default target: show help. Use `make all` for a full cross-build.
 help: ## Show this help screen
-	@echo '$(PROGRAM) - build helpers @(#) $$Id: Makefile,v 1.3 2026/12/02 20:04:28 ralph Exp $$'
+	@echo '$(PROGRAM) - build helpers @(#) $$Id: Makefile,v 1.4 2026/12/03 16:27:10 ralph Exp $$'
 	@echo "Commit:         $(COMMIT_ID)"
 	@echo "Latest Git tag: $(VERSION)"
 	@echo "Source version: $(SRC_VERSION) ($(PROGRAM).go -> $(TAG))"
@@ -144,9 +144,10 @@ install: $(HOST_OS)/$(HOST_ARCH) ## Install the native host build to $(HOME)/bin
 
 ##@ Release
 
-# ENH: Increment version in $(PROGRAM).go via verinc (e.g. 1.0.3 -> 1.0.4)
+# ENH: Increment version in $(PROGRAM).go via verinc (e.g. 1.0.5 -> 1.0.6)
 # and commit all staged/modified changes with DCO Signed-off-by trailer so
 # `make settag` or `make release` can tag the bumped commit immediately.
+# Unified flag `-get` with SRC_VERSION above so verinc invocations match.
 bump: ## Increment version in $(PROGRAM).go via verinc and commit with DCO
 	@set -e; \
 	if ! command -v $(VERINC) >/dev/null 2>&1; then \
@@ -157,7 +158,7 @@ bump: ## Increment version in $(PROGRAM).go via verinc and commit with DCO
 	  echo "[!!] git config user.name or user.email is missing"; exit 1; \
 	fi; \
 	$(VERINC) -v $(PROGRAM).go; \
-	new_ver=$$($(VERINC) -g $(PROGRAM).go); \
+	new_ver=$$($(VERINC) -get $(PROGRAM).go); \
 	git add -A; \
 	git commit -s -m "Bump version to v$$new_ver"; \
 	echo "[Info] Bumped and committed v$$new_ver with Signed-off-by: $(GIT_NAME) <$(GIT_EMAIL)>"
@@ -275,8 +276,8 @@ push: ## Push current branch HEAD to $(GIT_REMOTE)
 	echo "[Info] Pushing branch HEAD to $(GIT_REMOTE)..."; \
 	git push $(GIT_REMOTE) HEAD
 
-release: ## Run tests, tag HEAD, and push sequentially (safe even with -j)
-	$(MAKE) test
+release: ## Run check (vet + tests), tag HEAD, and push sequentially (safe even with -j)
+	$(MAKE) check
 	$(MAKE) settag
 	$(MAKE) pushtag
 	@echo "[Info] Release $(TAG) published."
@@ -303,12 +304,19 @@ distclean: clean ## clean + remove untracked backup/coverage artifacts
 fmt: ## Format all Go sources
 	$(GO) fmt ./...
 
-vet: ## Run go vet
+vet: ## Run go vet across host and cross-platform targets (32-bit & Windows)
 	$(GO) vet ./...
+	GOOS=linux GOARCH=386 $(GO) vet .
+	GOOS=windows GOARCH=amd64 $(GO) vet .
+	GOOS=windows GOARCH=386 $(GO) vet .
+	GOOS=darwin GOARCH=arm64 $(GO) vet .
 
-test: ## Run go test
+test: ## Run unit and regression test suite
 	$(GO) test ./...
+
+check: vet test ## Run multi-arch go vet + full regression test suite
 
 pdf: $(PROGRAM).md ## Generate PDF from $(PROGRAM).md
 	@echo "[Info] Generating PDF documentation..."
 	markdown2pdf -r $(PROGRAM).md || echo "[!!] markdown2pdf not available"
+	

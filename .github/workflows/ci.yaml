@@ -1,5 +1,6 @@
 # lofr
 # Continuous Integration (.github/workflows/ci.yml)
+
 name: CI
 
 on:
@@ -15,6 +16,7 @@ jobs:
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -22,13 +24,14 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
           check-latest: true
+          cache: false
 
       - name: Verify formatting & run go vet
         run: go vet ./...
