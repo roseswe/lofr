@@ -1,5 +1,5 @@
 /*
- * $Header: /home/cvs/src/go/lofr/lofr.go,v 1.17 2026/12/02 20:04:28 ralph Exp $
+ * $Header: /home/cvs/src/go/lofr/lofr.go,v 1.18 2026/12/03 16:27:10 ralph Exp $
  * -----------------------------------------------------------------------------
  * Go (Golang) program with English output. It must run on Linux, macOS,
  * ARM, and Windows 32/64-bit architectures without external C CGO dependencies.
@@ -33,6 +33,10 @@
  *     - '-m', '--ms' for MS formatting purge mode (reports MS items in --dry & --fix).
  *     - '-s', '--suse' for SUSE mode (looks up suse.ini in ~/src/go/lofr/ and
  *       additionally in the lofr executable directory, plus enables --ms).
+ *     - '--png' to losslessly repair embedded PNG streams (append missing IEND
+ *       trailers, strip corrupt/duplicate iCCP Photoshop sRGB chunks, and purge
+ *       zero-byte dead Pictures/* entries).
+ *     - '--png-only' to run '--png' stream repairs without modifying document fonts.
  *     - '-n', '--nobackup', '--no-backup' to skip creation of .bak files.
  *     - '-w', '--writeini' to write default INI file.
  *     - '-i', '--ini <path>' to specify custom INI file path.
@@ -40,7 +44,24 @@
  *     - '-p', '--plain', '--ascii' to force plain 7-bit ASCII output (auto when piped).
  *     - '--emoji' to force Unicode emojis & box-drawing even when piped.
  *
- * Code Review Findings, Security Fixes & Enhancements (Rev 1.12 - 1.17):
+ * Code Review Findings, Security Fixes & Enhancements (Rev 1.12 - 1.18):
+ * - [ENHANCEMENT - Rev 1.18] Dedicated '--png' & '--png-only' Lossless PNG Sanitizer:
+ *   Diagnostic inspection of legacy SLES 11-15 .odp/.odt decks revealed two exact
+ *   binary causes behind headless LibreOffice 'libpng' stderr noise:
+ *   1) "libpng error: Stream read: no data read from the stream." -> Legacy
+ *      OpenOffice/StarOffice/Impress exports wrote valid IHDR + IDAT PNG chunks
+ *      into Pictures/*.png (e.g., 30 images in SLES4SAPApps, 3 in ReaR.odp, 2 in
+ *      systemd.odp) without the mandatory 12-byte IEND trailer! libpng hits EOF
+ *      reading the chunk header after IDAT. '--png' losslessly appends the
+ *      canonical 12-byte IEND chunk (CRC32=0xAE426082) without touching pixels.
+ *   2) "libpng warning: iCCP: known incorrect sRGB profile" & "too many profiles"
+ *      -> Legacy PNGs carried outdated 'Photoshop ICC profile' iCCP chunks (some
+ *      with 5 consecutive iCCP chunks in one PNG!). '--png' losslessly strips
+ *      iCCP and duplicate sRGB chunks while preserving compressed IDAT data.
+ *   3) Zero-byte Pictures/* streams -> Safely removed along with manifest.xml
+ *      and dangling self-closing <draw:image> tags.
+ * - [ENHANCEMENT - Rev 1.18] Extended gpRegexMsTemplateMeta to also strip stale
+ *   PowerPoint (.potx/.potm) and Excel (.xltx/.xltm) template links per lofr.md.
  * - [CRITICAL BUGFIX - Rev 1.17] LibreOffice 26.8 'mimetype' Data Descriptor Fix:
  *   Go's zip.Writer.CreateHeader() unconditionally sets General Purpose Bit 3
  *   (0x0008 Data Descriptor) with CRC32=0 and Size=0 in the local header, which
@@ -51,9 +72,10 @@
  *   and 'file:///...') when stripping Fonts/* entries from META-INF/manifest.xml
  *   and MS template links from meta.xml, plus disabled EmbedFonts* in settings.xml.
  * - [SECURITY] Symlink Ownership Enforcement (root or current user only).
- * - [SECURITY] ZIP Bomb / DoS Prevention (64 MiB limit per XML stream).
+ * - [SECURITY] ZIP Bomb / DoS Prevention (64 MiB XML cap, 128 MiB media cap).
  * - [SECURITY] XML Attribute Escaping & ZIP Slip Path Traversal Rejection.
  * - [FEATURE] Automatic Pipe/Pager ASCII Detection (clean output in 'less').
+ * - [STYLE] Strict Hungarian Notation with unique loop/local names & no nested comments.
  * -----------------------------------------------------------------------------
  */
 
@@ -61,6 +83,8 @@ package main
 
 import (
 	"archive/zip"
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -76,8 +100,8 @@ import (
 
 // Global Constants & Versioning (Hungarian 'g' prefix for global scope)
 const (
-	// Version comes from CVS $Id: lofr.go,v 1.17 2026/12/02 20:04:28 ralph Exp $ keyword; keep untouched inside program logic
-	gszAppVersion          string = "@(#) $Id: lofr.go,v 1.17 2026/12/02 20:04:28 ralph Exp $"
+	// Version comes from CVS $Id: lofr.go,v 1.18 2026/12/03 16:27:10 ralph Exp $ keyword; keep untouched inside program logic
+	gszAppVersion          string = "@(#) $Id: lofr.go,v 1.18 2026/12/03 16:27:10 ralph Exp $"
 	gszDefaultIniFilename  string = "lofr.ini"
 	gszSuseIniFilename     string = "suse.ini"
 	gszUntrustedSymlinkMsg string = "refusing to follow a symlink owned by an untrusted user"
@@ -85,21 +109,34 @@ const (
 	// Security Cap: Maximum uncompressed bytes allowed per ODF XML file (64 MiB)
 	giMaxXmlEntrySizeBytes int64 = 64 * 1024 * 1024
 
+	// Security Cap: Maximum uncompressed bytes allowed per ODF PNG media stream (128 MiB)
+	giMaxMediaEntrySizeBytes int64 = 128 * 1024 * 1024
+
 	// Unique OS Exit Codes (Documented in --help and header)
-	giExitSuccess     int = 0 // All operations completed without error
-	giExitErrGeneral  int = 1 // One or more documents failed processing
-	giExitErrArgs     int = 2 // Invalid, missing, or conflicting CLI arguments
-	giExitErrIni      int = 3 // INI configuration missing, unreadable, or malformed
-	giExitErrIO       int = 4 // File system, backup, or ZIP I/O error
-	giExitErrNoFiles  int = 5 // No matching LibreOffice documents discovered
-	giExitErrWriteIni int = 6 // Failed writing default lofr.ini file
-	giExitErrHomeDir  int = 7 // Failed resolving user home directory
-	giExitErrSecurity int = 8 // Security violation (untrusted symlink, ZIP bomb, traversal)
-	giExitErrLogFile  int = 9 // Failed opening or writing specified audit log file
+	giExitSuccess     int = 0  // All operations completed without error
+	giExitErrGeneral  int = 1  // One or more documents failed processing
+	giExitErrArgs     int = 2  // Invalid, missing, or conflicting CLI arguments
+	giExitErrIni      int = 3  // INI configuration missing, unreadable, or malformed
+	giExitErrIO       int = 4  // File system, backup, or ZIP I/O error
+	giExitErrNoFiles  int = 5  // No matching LibreOffice documents discovered
+	giExitErrWriteIni int = 6  // Failed writing default lofr.ini file
+	giExitErrHomeDir  int = 7  // Failed resolving user home directory
+	giExitErrSecurity int = 8  // Security violation (untrusted symlink, ZIP bomb, traversal)
+	giExitErrLogFile  int = 9  // Failed opening or writing specified audit log file
+	giExitErrPng      int = 10 // Oversized or unrecoverable PNG media stream error
 )
 
-// Sentinel error used internally when an untrusted symlink is refused
-var gerrUntrustedSymlink = errors.New(gszUntrustedSymlinkMsg)
+// Sentinel errors used internally for security and PNG stream enforcement
+var (
+	gerrUntrustedSymlink = errors.New(gszUntrustedSymlinkMsg)
+	gerrPngStreamFailure = errors.New("embedded PNG stream exceeded safety bounds")
+)
+
+// Canonical PNG 8-byte signature and 12-byte IEND trailer (length=0, "IEND", IEEE CRC32=0xAE426082)
+var (
+	gabPngMagicSignature = []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}
+	gabPngCanonicalIend  = []byte{0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82}
+)
 
 // stMsPurgeStats tracks itemized Microsoft Office artifacts detected or purged
 // when gbMsFormatMode (-m / --ms / -s / --suse) is enabled.
@@ -118,6 +155,21 @@ type stMsPurgeStats struct {
 	arrszReplacedFonts []string
 } // end:stMsPurgeStats
 
+// stPngSanitizeStats tracks itemized PNG binary stream repairs detected or
+// applied when gbPngCleanMode (--png / --png-only) is enabled.
+type stPngSanitizeStats struct {
+	iMissingIendFixed    int
+	iIccpChunksStripped  int
+	iDupSrgbStripped     int
+	iTrailingBytesTrim   int
+	iPngFilesModified    int
+	iZeroByteStreamsDrop int
+	iManifestPicsCleaned int
+	iXmlEmptyDrawCleaned int
+	arrszRepairedPngs    []string
+	arrszDroppedZeroPics []string
+} // end:stPngSanitizeStats
+
 // stUiGlyphs holds console glyphs that switch between Unicode/Emoji (TTY) and
 // pure 7-bit ASCII (piped to less/grep/files or -p / --plain).
 type stUiGlyphs struct {
@@ -126,6 +178,7 @@ type stUiGlyphs struct {
 	szVerbosePrefix string
 	szDocIcon       string
 	szBroomIcon     string
+	szImageIcon     string
 	szSearchIcon    string
 	szPackageIcon   string
 	szCheckIcon     string
@@ -140,7 +193,7 @@ type stUiGlyphs struct {
 } // end:stUiGlyphs
 
 // Default template for 'lofr.ini' (includes Office 365 Cloud, CJK & legacy aliases)
-const gszDefaultIniContent string = `; @(#) $Id: lofr.go,v 1.17 2026/12/02 20:04:28 ralph Exp $
+const gszDefaultIniContent string = `; @(#) $Id: lofr.go,v 1.18 2026/12/03 16:27:10 ralph Exp $
 ; ===============================================================================
 ; SUSE Font Replacements Matrix
 ; ===============================================================================
@@ -333,6 +386,8 @@ var (
 	gbDryRunMode       bool   = false
 	gbFixMode          bool   = false
 	gbMsFormatMode     bool   = false
+	gbPngCleanMode     bool   = false
+	gbPngOnlyMode      bool   = false
 	gbNoBackupMode     bool   = false
 	gbWriteIniMode     bool   = false
 	gbSuseMode         bool   = false
@@ -366,7 +421,7 @@ var (
 	gpRegexMsoUserMetaPair    = regexp.MustCompile(`(?is)<meta:user-defined\b(?:[^/>]|/[^>])*\bmeta:name="(?:mso|Microsoft|Custom|pid)[^"]*"(?:[^/>]|/[^>])*>[^<]*</meta:user-defined>`)
 	gpRegexWordRsid           = regexp.MustCompile(`(?i)\s+officeooo:(?:paragraph-)?rsid="[^"]*"`)
 	gpRegexWordGoBackSingle   = regexp.MustCompile(`(?i)<text:bookmark\b(?:[^/>]|/[^>])*\btext:name="_GoBack"(?:[^/>]|/[^>])*/>`)
-	gpRegexMsTemplateMeta     = regexp.MustCompile(`(?i)<meta:template\b(?:[^/>]|/[^>])*\bxlink:href="[^"]*?(?:Normal\.dotm|\.dotx|\.dotm)"(?:[^/>]|/[^>])*/>`)
+	gpRegexMsTemplateMeta     = regexp.MustCompile(`(?i)<meta:template\b(?:[^/>]|/[^>])*\bxlink:href="[^"]*?(?:Normal\.dotm|\.dotx|\.dotm|\.potx|\.potm|\.xltx|\.xltm)"(?:[^/>]|/[^>])*/>`)
 	gpRegexMsGeneratorMeta    = regexp.MustCompile(`(?is)<meta:generator>[^<]*?(?:Microsoft|Word|PowerPoint|Excel)[^<]*?</meta:generator>`)
 	gpRegexFontFaceSrc        = regexp.MustCompile(`(?is)<svg:font-face-src\b(?:[^/>]|/[^>])*>.*?</svg:font-face-src>`)
 	gpRegexFontFaceSrcSelf    = regexp.MustCompile(`(?i)<svg:font-face-src\b(?:[^/>]|/[^>])*/>`)
@@ -437,6 +492,7 @@ func fnBuildUiGlyphs(bUseRichUnicode bool) stUiGlyphs {
 			szVerbosePrefix: "[!] 🔍 [VERBOSE] ",
 			szDocIcon:       "📄 ",
 			szBroomIcon:     "🧹 ",
+			szImageIcon:     "🖼️  ",
 			szSearchIcon:    "🔍 ",
 			szPackageIcon:   "📦 ",
 			szCheckIcon:     "✅ ",
@@ -457,6 +513,7 @@ func fnBuildUiGlyphs(bUseRichUnicode bool) stUiGlyphs {
 		szVerbosePrefix: "[!] [VERBOSE] ",
 		szDocIcon:       "",
 		szBroomIcon:     "",
+		szImageIcon:     "",
 		szSearchIcon:    "",
 		szPackageIcon:   "",
 		szCheckIcon:     "[OK] ",
@@ -527,22 +584,30 @@ func main() {
 
 	fnLogInfo(gstUi.szDocIcon + "Starting LibreOffice Font Replacement Utility v" + gszAppVersion)
 
-	var errLoadIni error
-	gmapszReplacements, errLoadIni = fnLoadFontReplacements()
-	if errLoadIni != nil {
-		if errors.Is(errLoadIni, gerrUntrustedSymlink) {
-			fnLogError(fmt.Sprintf("Security policy blocked INI configuration load: %v", errLoadIni))
-			os.Exit(giExitErrSecurity)
-		} // end:if errors.Is untrusted symlink
-		fnLogError(fmt.Sprintf("Failed to parse font replacement table: %v", errLoadIni))
-		os.Exit(giExitErrIni)
-	} // end:if errLoadIni != nil
+	if !gbPngOnlyMode {
+		var errLoadIni error
+		gmapszReplacements, errLoadIni = fnLoadFontReplacements()
+		if errLoadIni != nil {
+			if errors.Is(errLoadIni, gerrUntrustedSymlink) {
+				fnLogError(fmt.Sprintf("Security policy blocked INI configuration load: %v", errLoadIni))
+				os.Exit(giExitErrSecurity)
+			} // end:if errors.Is untrusted symlink
+			fnLogError(fmt.Sprintf("Failed to parse font replacement table: %v", errLoadIni))
+			os.Exit(giExitErrIni)
+		} // end:if errLoadIni != nil
+	} else {
+		gmapszReplacements = make(map[string]string)
+	} // end:if !gbPngOnlyMode
 
 	if gbMsFormatMode {
 		fnLogInfo(gstUi.szBroomIcon + "MS Purge Mode (--ms) ACTIVE: MS Office fonts, PUA symbols, RSIDs, EmbedFonts flags & Fonts/* blobs will be purged.")
 	} // end:if gbMsFormatMode
 
-	if gbVerboseMode {
+	if gbPngCleanMode {
+		fnLogInfo(gstUi.szImageIcon + "PNG Stream Sanitizer (--png) ACTIVE: Missing IEND trailers, corrupt/duplicate iCCP profiles & 0-byte streams will be repaired.")
+	} // end:if gbPngCleanMode
+
+	if gbVerboseMode && !gbPngOnlyMode {
 		fnLogInfo(fmt.Sprintf("Master Mappings: Prop='%s', NonProp='%s', Emoji='%s'", gszMasterProp, gszMasterNonProp, gszMasterEmoji))
 		fnLogInfo(fmt.Sprintf("Loaded %d font replacement rules.", len(gmapszReplacements)))
 		for szOldFontKey, szNewFontVal := range gmapszReplacements {
@@ -570,6 +635,7 @@ func main() {
 	iProcessedDocCount := 0
 	iFailedDocCount := 0
 	bSecurityErrorSeen := false
+	bPngErrorSeen := false
 
 	for iDocIdx, szCurrentDocPath := range arrszDiscoveredFiles {
 		_ = iDocIdx
@@ -580,6 +646,9 @@ func main() {
 				iFailedDocCount++
 				continue
 			} // end:if errors.Is untrusted symlink
+			if errors.Is(errProcessDoc, gerrPngStreamFailure) {
+				bPngErrorSeen = true
+			} // end:if errors.Is PNG failure
 			fnLogError(fmt.Sprintf("Failed to process '%s': %v", szCurrentDocPath, errProcessDoc))
 			iFailedDocCount++
 		} else {
@@ -591,6 +660,9 @@ func main() {
 	if bSecurityErrorSeen {
 		os.Exit(giExitErrSecurity)
 	} // end:if bSecurityErrorSeen
+	if bPngErrorSeen {
+		os.Exit(giExitErrPng)
+	} // end:if bPngErrorSeen
 	if iFailedDocCount > 0 {
 		os.Exit(giExitErrGeneral)
 	} // end:if iFailedDocCount > 0
@@ -623,6 +695,11 @@ func fnParseCommandLineArgs() int {
 		case "-s", "--suse":
 			gbSuseMode = true
 			gbMsFormatMode = true
+		case "--png":
+			gbPngCleanMode = true
+		case "--png-only":
+			gbPngCleanMode = true
+			gbPngOnlyMode = true
 		case "-p", "--plain", "--ascii", "--no-emoji":
 			gbPlainAsciiMode = true
 			gbForceEmojiMode = false
@@ -672,6 +749,11 @@ func fnParseCommandLineArgs() int {
 		fnLogError("Cannot use '--dry' and '--fix' simultaneously. Please choose one mode.")
 		return giExitErrArgs
 	} // end:if gbDryRunMode && gbFixMode
+
+	if gbPngOnlyMode && (gbMsFormatMode || gbSuseMode || gszCustomIniPath != "") {
+		fnLogError("Cannot combine '--png-only' with font/MS options ('-m', '-s', '-i'). Use '--png' instead to run both.")
+		return giExitErrArgs
+	} // end:if conflicting --png-only
 
 	return giExitSuccess
 } // end:fnParseCommandLineArgs
@@ -809,7 +891,8 @@ func fnResolveSuseIniPathWithDirs(szHomeDir string, szExeDir string) (string, er
 	} // end:if szExeDir != ""
 
 	var errLastSeen error
-	for _, szCandidatePath := range arrszSuseCandidates {
+	for iCandIdx, szCandidatePath := range arrszSuseCandidates {
+		_ = iCandIdx
 		szSafeIni, pInfoIni, errStatIni := fnSafeResolveAndStat(szCandidatePath)
 		if errStatIni == nil && !pInfoIni.IsDir() {
 			return szSafeIni, nil
@@ -873,7 +956,10 @@ func fnLoadFontReplacements() (map[string]string, error) {
 		} // end:if pCustomInfo.IsDir()
 		szSelectedIniPath = szSafeCustom
 	} else if gbSuseMode {
-		szHomeDir, _ := os.UserHomeDir()
+		szHomeDir, errHome := os.UserHomeDir()
+		if errHome != nil && szExeDir == "" {
+			return nil, errHome
+		} // end:if errHome != nil
 		szResolvedSuseIni, errSuse := fnResolveSuseIniPathWithDirs(szHomeDir, szExeDir)
 		if errSuse != nil {
 			return nil, errSuse
@@ -917,7 +1003,8 @@ func fnParseIniData(szIniText string) (map[string]string, error) {
 	arrszIniLines := strings.Split(szIniText, "\n")
 	szActiveSection := ""
 
-	for _, szPass1Line := range arrszIniLines {
+	for iPass1Idx, szPass1Line := range arrszIniLines {
+		_ = iPass1Idx
 		szTrimmedPass1 := strings.TrimSpace(szPass1Line)
 		if szTrimmedPass1 == "" || strings.HasPrefix(szTrimmedPass1, ";") || strings.HasPrefix(szTrimmedPass1, "#") {
 			continue
@@ -951,7 +1038,8 @@ func fnParseIniData(szIniText string) (map[string]string, error) {
 	} // end:for Pass 1 arrszIniLines
 
 	szActiveSection = ""
-	for _, szPass2Line := range arrszIniLines {
+	for iPass2Idx, szPass2Line := range arrszIniLines {
+		_ = iPass2Idx
 		szTrimmedPass2 := strings.TrimSpace(szPass2Line)
 		if szTrimmedPass2 == "" || strings.HasPrefix(szTrimmedPass2, ";") || strings.HasPrefix(szTrimmedPass2, "#") {
 			continue
@@ -1038,7 +1126,8 @@ func fnFindLibreOfficeDocuments(arrszSearchRoots []string) ([]string, error) {
 		})
 	} // end:fnWalkTrustedTree
 
-	for _, szRootInput := range arrszSearchRoots {
+	for iRootIdx, szRootInput := range arrszSearchRoots {
+		_ = iRootIdx
 		szResolvedRoot, pRootInfo, errStatRoot := fnSafeResolveAndStat(szRootInput)
 		if errStatRoot != nil {
 			if errors.Is(errStatRoot, gerrUntrustedSymlink) {
@@ -1071,24 +1160,35 @@ func fnFindLibreOfficeDocuments(arrszSearchRoots []string) ([]string, error) {
 // enforces giMaxXmlEntrySizeBytes to mitigate ZIP bomb memory exhaustion.
 // ---------------------------------------------------------------------------
 func fnReadBoundedZipEntry(pZipEntry *zip.File) ([]byte, error) {
+	return fnReadBoundedZipEntryWithCap(pZipEntry, giMaxXmlEntrySizeBytes, "XML")
+} // end:fnReadBoundedZipEntry
+
+// ---------------------------------------------------------------------------
+// fnReadBoundedZipEntryWithCap reads a ZIP entry stream with an explicit byte
+// ceiling (iMaxAllowedBytes) to guard against oversized XML or media streams.
+// ---------------------------------------------------------------------------
+func fnReadBoundedZipEntryWithCap(pZipEntry *zip.File, iMaxAllowedBytes int64, szKindLabel string) ([]byte, error) {
 	pEntryStream, errOpenStream := pZipEntry.Open()
 	if errOpenStream != nil {
 		return nil, errOpenStream
 	} // end:if errOpenStream != nil
 	defer pEntryStream.Close()
 
-	pLimitedReader := io.LimitReader(pEntryStream, giMaxXmlEntrySizeBytes+1)
-	abData, errReadStream := io.ReadAll(pLimitedReader)
+	pLimitedReader := io.LimitReader(pEntryStream, iMaxAllowedBytes+1)
+	abStreamData, errReadStream := io.ReadAll(pLimitedReader)
 	if errReadStream != nil {
 		return nil, errReadStream
 	} // end:if errReadStream != nil
 
-	if int64(len(abData)) > giMaxXmlEntrySizeBytes {
-		return nil, fmt.Errorf("security limit exceeded: XML entry '%s' exceeds %d MiB", pZipEntry.Name, giMaxXmlEntrySizeBytes/(1024*1024))
+	if int64(len(abStreamData)) > iMaxAllowedBytes {
+		if szKindLabel == "PNG" {
+			return nil, fmt.Errorf("%w: '%s' exceeds %d MiB", gerrPngStreamFailure, pZipEntry.Name, iMaxAllowedBytes/(1024*1024))
+		} // end:if PNG stream limit exceeded
+		return nil, fmt.Errorf("security limit exceeded: %s entry '%s' exceeds %d MiB", szKindLabel, pZipEntry.Name, iMaxAllowedBytes/(1024*1024))
 	} // end:if security cap exceeded
 
-	return abData, nil
-} // end:fnReadBoundedZipEntry
+	return abStreamData, nil
+} // end:fnReadBoundedZipEntryWithCap
 
 // ---------------------------------------------------------------------------
 // fnIsEmbeddedFontEntry returns true when a ZIP archive entry resides inside
@@ -1098,6 +1198,252 @@ func fnIsEmbeddedFontEntry(szEntryName string) bool {
 	szNormalizedEntry := strings.ReplaceAll(szEntryName, "\\", "/")
 	return strings.HasPrefix(strings.ToLower(szNormalizedEntry), "fonts/")
 } // end:fnIsEmbeddedFontEntry
+
+// ---------------------------------------------------------------------------
+// fnIsCandidateMediaEntry returns true when a ZIP entry is inside Pictures/,
+// Thumbnails/, media/, or carries a .png file extension.
+// ---------------------------------------------------------------------------
+func fnIsCandidateMediaEntry(szEntryName string) bool {
+	szNormMedia := strings.ToLower(strings.ReplaceAll(szEntryName, "\\", "/"))
+	return strings.HasPrefix(szNormMedia, "pictures/") ||
+		strings.HasPrefix(szNormMedia, "thumbnails/") ||
+		strings.HasPrefix(szNormMedia, "media/") ||
+		strings.HasSuffix(szNormMedia, ".png")
+} // end:fnIsCandidateMediaEntry
+
+// ---------------------------------------------------------------------------
+// fnSanitizeSinglePngStream performs lossless binary chunk inspection and
+// repair on a PNG byte slice:
+// 1. Strips all 'iCCP' chunks (resolves 'libpng warning: iCCP: known incorrect
+//    sRGB profile' and 'libpng warning: iCCP: too many profiles' when legacy
+//    Photoshop PNGs embed up to 5 consecutive iCCP chunks).
+// 2. Strips duplicate 'sRGB' chunks if more than one is present.
+// 3. Appends the canonical 12-byte 'IEND' chunk if valid IHDR + IDAT chunks
+//    were read cleanly right up to EOF without an IEND trailer (resolves
+//    'libpng error: Stream read: no data read from the stream.' found in
+//    legacy StarOffice / OpenOffice / Impress .odp exports!).
+// 4. Trims extraneous trailing garbage bytes after a valid 'IEND' chunk.
+// 5. Enforces unsigned 32-bit remaining-length bounds prior to int conversion
+//    so 32-bit targets (linux/386, windows/386, linux/arm) cannot wrap around.
+// All compressed IDAT pixel payloads and chunk CRCs remain 100% untouched.
+// ---------------------------------------------------------------------------
+func fnSanitizeSinglePngStream(abRawPng []byte) ([]byte, stPngSanitizeStats, bool) {
+	var stLocalPngStats stPngSanitizeStats
+
+	if len(abRawPng) < 8 || !bytes.Equal(abRawPng[:8], gabPngMagicSignature) {
+		return abRawPng, stLocalPngStats, false
+	} // end:if not a PNG signature
+
+	var bufSanitizedPng bytes.Buffer
+	bufSanitizedPng.Grow(len(abRawPng) + 12)
+	bufSanitizedPng.Write(gabPngMagicSignature)
+
+	iChunkCursor := 8
+	bSeenIhdr := false
+	iIdatCount := 0
+	bSeenSrgb := false
+	bSeenIend := false
+	bAnyChunkEdited := false
+
+	for iChunkCursor < len(abRawPng) {
+		// Need at least 12 bytes for [4-byte length][4-byte ASCII tag][4-byte CRC]
+		if iChunkCursor+12 > len(abRawPng) {
+			return abRawPng, stPngSanitizeStats{}, false
+		} // end:if truncated chunk header
+
+		u32ChunkDataLen := binary.BigEndian.Uint32(abRawPng[iChunkCursor : iChunkCursor+4])
+		u32RemainingPayloadCap := uint32(len(abRawPng) - (iChunkCursor + 12))
+		if u32ChunkDataLen > u32RemainingPayloadCap {
+			return abRawPng, stPngSanitizeStats{}, false
+		} // end:if truncated or 32-bit-overflowing chunk payload
+
+		szChunkTag := string(abRawPng[iChunkCursor+4 : iChunkCursor+8])
+		iNextChunkOffset := iChunkCursor + 12 + int(u32ChunkDataLen)
+
+		// Verify chunk IEEE CRC32 over [4-byte tag + chunk data] before editing
+		u32StoredChunkCrc := binary.BigEndian.Uint32(abRawPng[iNextChunkOffset-4 : iNextChunkOffset])
+		u32ComputedChunkCrc := crc32.ChecksumIEEE(abRawPng[iChunkCursor+4 : iNextChunkOffset-4])
+		if u32StoredChunkCrc != u32ComputedChunkCrc {
+			return abRawPng, stPngSanitizeStats{}, false
+		} // end:if corrupt chunk CRC
+
+		switch szChunkTag {
+		case "IHDR":
+			bSeenIhdr = true
+		case "IDAT":
+			iIdatCount++
+		case "iCCP":
+			// CRITICAL FIX: Drop broken/duplicate Photoshop iCCP color profiles!
+			stLocalPngStats.iIccpChunksStripped++
+			bAnyChunkEdited = true
+			iChunkCursor = iNextChunkOffset
+			continue
+		case "sRGB":
+			if bSeenSrgb {
+				stLocalPngStats.iDupSrgbStripped++
+				bAnyChunkEdited = true
+				iChunkCursor = iNextChunkOffset
+				continue
+			} // end:if duplicate sRGB chunk
+			bSeenSrgb = true
+		case "IEND":
+			bSeenIend = true
+			bufSanitizedPng.Write(abRawPng[iChunkCursor:iNextChunkOffset])
+			if iNextChunkOffset < len(abRawPng) {
+				stLocalPngStats.iTrailingBytesTrim += len(abRawPng) - iNextChunkOffset
+				bAnyChunkEdited = true
+			} // end:if trailing garbage after IEND
+			iChunkCursor = len(abRawPng)
+			continue
+		} // end:switch szChunkTag
+
+		bufSanitizedPng.Write(abRawPng[iChunkCursor:iNextChunkOffset])
+		iChunkCursor = iNextChunkOffset
+	} // end:for iChunkCursor
+
+	// CRITICAL FIX FOR "libpng error: Stream read: no data read from the stream.":
+	// Legacy ODF slides frequently contain complete, CRC-valid IHDR + IDAT chunks
+	// that end abruptly at EOF without the 12-byte IEND chunk!
+	if bSeenIhdr && iIdatCount > 0 && !bSeenIend {
+		bufSanitizedPng.Write(gabPngCanonicalIend)
+		stLocalPngStats.iMissingIendFixed++
+		bAnyChunkEdited = true
+	} // end:if missing IEND trailer on valid PNG
+
+	if !bAnyChunkEdited {
+		return abRawPng, stPngSanitizeStats{}, false
+	} // end:if PNG was already clean
+
+	stLocalPngStats.iPngFilesModified = 1
+	return bufSanitizedPng.Bytes(), stLocalPngStats, true
+} // end:fnSanitizeSinglePngStream
+
+// ---------------------------------------------------------------------------
+// fnMergePngSanitizeStats accumulates per-image PNG repair counters into pDst.
+// ---------------------------------------------------------------------------
+func fnMergePngSanitizeStats(pDst *stPngSanitizeStats, stSrc stPngSanitizeStats) {
+	pDst.iMissingIendFixed += stSrc.iMissingIendFixed
+	pDst.iIccpChunksStripped += stSrc.iIccpChunksStripped
+	pDst.iDupSrgbStripped += stSrc.iDupSrgbStripped
+	pDst.iTrailingBytesTrim += stSrc.iTrailingBytesTrim
+	pDst.iPngFilesModified += stSrc.iPngFilesModified
+	pDst.iZeroByteStreamsDrop += stSrc.iZeroByteStreamsDrop
+	pDst.iManifestPicsCleaned += stSrc.iManifestPicsCleaned
+	pDst.iXmlEmptyDrawCleaned += stSrc.iXmlEmptyDrawCleaned
+	pDst.arrszRepairedPngs = append(pDst.arrszRepairedPngs, stSrc.arrszRepairedPngs...)
+	pDst.arrszDroppedZeroPics = append(pDst.arrszDroppedZeroPics, stSrc.arrszDroppedZeroPics...)
+} // end:fnMergePngSanitizeStats
+
+// ---------------------------------------------------------------------------
+// fnHasAnyPngSanitizeActivity returns true if at least one PNG stream or dead
+// 0-byte media entry requires (or received) repair.
+// ---------------------------------------------------------------------------
+func fnHasAnyPngSanitizeActivity(stPngStats stPngSanitizeStats) bool {
+	return stPngStats.iPngFilesModified > 0 ||
+		stPngStats.iZeroByteStreamsDrop > 0 ||
+		stPngStats.iManifestPicsCleaned > 0 ||
+		stPngStats.iXmlEmptyDrawCleaned > 0
+} // end:fnHasAnyPngSanitizeActivity
+
+// ---------------------------------------------------------------------------
+// fnCleanSpecificManifestPaths removes manifest:file-entry elements whose
+// manifest:full-path matches any path inside mapbDeadPaths (e.g. 0-byte pics).
+// ---------------------------------------------------------------------------
+func fnCleanSpecificManifestPaths(abManifestXml []byte, mapbDeadPaths map[string]bool) ([]byte, int, bool) {
+	if len(mapbDeadPaths) == 0 {
+		return abManifestXml, 0, false
+	} // end:if no dead paths
+
+	szManifestStr := string(abManifestXml)
+	iTotalCleaned := 0
+
+	for szDeadPath := range mapbDeadPaths {
+		szQuotedMeta := regexp.QuoteMeta(szDeadPath)
+		pDeadSelfRegex := regexp.MustCompile(`(?i)[ \t]*<manifest:file-entry\b(?:[^/>]|/[^>])*\bmanifest:full-path="` + szQuotedMeta + `"(?:[^/>]|/[^>])*/>\r?\n?`)
+		if arrszMatches := pDeadSelfRegex.FindAllString(szManifestStr, -1); len(arrszMatches) > 0 {
+			iTotalCleaned += len(arrszMatches)
+			szManifestStr = pDeadSelfRegex.ReplaceAllString(szManifestStr, "")
+		} // end:if self-closing dead manifest entry
+	} // end:for mapbDeadPaths
+
+	if iTotalCleaned == 0 {
+		return abManifestXml, 0, false
+	} // end:if nothing removed
+	return []byte(szManifestStr), iTotalCleaned, szManifestStr != string(abManifestXml)
+} // end:fnCleanSpecificManifestPaths
+
+// ---------------------------------------------------------------------------
+// fnCleanDeadImageHrefsInXml strips self-closing <draw:image xlink:href="..."/>
+// tags referencing 0-byte dropped media entries so LibreOffice never opens a
+// missing stream while keeping surrounding <draw:frame> XML well-formed.
+// ---------------------------------------------------------------------------
+func fnCleanDeadImageHrefsInXml(abXmlData []byte, mapbDeadPaths map[string]bool) ([]byte, int, bool) {
+	if len(mapbDeadPaths) == 0 {
+		return abXmlData, 0, false
+	} // end:if no dead paths
+
+	szXmlText := string(abXmlData)
+	iRemovedDrawTags := 0
+
+	for szDeadHref := range mapbDeadPaths {
+		szEscHref := regexp.QuoteMeta(szDeadHref)
+		pDeadDrawRegex := regexp.MustCompile(`(?i)<draw:image\b(?:[^/>]|/[^>])*\bxlink:href="(?:\./)?` + szEscHref + `"(?:[^/>]|/[^>])*/>`)
+		if arrszDrawHits := pDeadDrawRegex.FindAllString(szXmlText, -1); len(arrszDrawHits) > 0 {
+			iRemovedDrawTags += len(arrszDrawHits)
+			szXmlText = pDeadDrawRegex.ReplaceAllString(szXmlText, "")
+		} // end:if dead draw:image hit
+	} // end:for mapbDeadPaths
+
+	if iRemovedDrawTags == 0 {
+		return abXmlData, 0, false
+	} // end:if no draw:image tags removed
+	return []byte(szXmlText), iRemovedDrawTags, szXmlText != string(abXmlData)
+} // end:fnCleanDeadImageHrefsInXml
+
+// ---------------------------------------------------------------------------
+// fnPrintPngSanitizeReport outputs a structured summary of PNG stream repairs
+// projected (--dry) or completed (--fix) when --png / --png-only is active.
+// ---------------------------------------------------------------------------
+func fnPrintPngSanitizeReport(stPngStats stPngSanitizeStats, bIsDryRun bool) {
+	if bIsDryRun {
+		fmt.Printf("   %s [DRY-RUN] Projected PNG Media Stream Repairs (--png):\n", gstUi.szTreeBranch)
+		if !fnHasAnyPngSanitizeActivity(stPngStats) {
+			fmt.Printf("   %s  %s (All embedded PNG streams are valid and clean)\n", gstUi.szTreePipe, gstUi.szTreeLast)
+			return
+		} // end:if no PNG issues in dry run
+	} else {
+		fmt.Printf("   %s %sRepaired PNG Media Streams (--png):\n", gstUi.szTreeBranch, gstUi.szImageIcon)
+		if !fnHasAnyPngSanitizeActivity(stPngStats) {
+			fmt.Printf("   %s  %s (No PNG streams required repair)\n", gstUi.szTreePipe, gstUi.szTreeLast)
+			return
+		} // end:if nothing repaired
+	} // end:if bIsDryRun
+
+	if stPngStats.iPngFilesModified > 0 {
+		fmt.Printf("   %s  %s PNG files sanitized:         %d image(s)\n", gstUi.szTreePipe, gstUi.szBullet, stPngStats.iPngFilesModified)
+	} // end:if iPngFilesModified > 0
+	if stPngStats.iMissingIendFixed > 0 {
+		fmt.Printf("   %s  %s Missing IEND trailers added: %d stream(s) (fixes 'Stream read' error)\n", gstUi.szTreePipe, gstUi.szBullet, stPngStats.iMissingIendFixed)
+	} // end:if iMissingIendFixed > 0
+	if stPngStats.iIccpChunksStripped > 0 {
+		fmt.Printf("   %s  %s Corrupt/dup iCCP chunks:     %d chunk(s) stripped\n", gstUi.szTreePipe, gstUi.szBullet, stPngStats.iIccpChunksStripped)
+	} // end:if iIccpChunksStripped > 0
+	if stPngStats.iDupSrgbStripped > 0 {
+		fmt.Printf("   %s  %s Duplicate sRGB chunks:       %d chunk(s) stripped\n", gstUi.szTreePipe, gstUi.szBullet, stPngStats.iDupSrgbStripped)
+	} // end:if iDupSrgbStripped > 0
+	if stPngStats.iTrailingBytesTrim > 0 {
+		fmt.Printf("   %s  %s Trailing bytes after IEND:   %d byte(s) trimmed\n", gstUi.szTreePipe, gstUi.szBullet, stPngStats.iTrailingBytesTrim)
+	} // end:if iTrailingBytesTrim > 0
+	if stPngStats.iZeroByteStreamsDrop > 0 {
+		fmt.Printf("   %s  %s Empty 0-byte media streams:  %d dead stream(s) removed\n", gstUi.szTreePipe, gstUi.szBullet, stPngStats.iZeroByteStreamsDrop)
+	} // end:if iZeroByteStreamsDrop > 0
+	if stPngStats.iManifestPicsCleaned > 0 {
+		fmt.Printf("   %s  %s META-INF/manifest.xml refs:  %d dead media entry(ies) cleaned\n", gstUi.szTreePipe, gstUi.szBullet, stPngStats.iManifestPicsCleaned)
+	} // end:if iManifestPicsCleaned > 0
+	if stPngStats.iXmlEmptyDrawCleaned > 0 {
+		fmt.Printf("   %s  %s Dead <draw:image> XML refs:  %d tag(s) removed\n", gstUi.szTreePipe, gstUi.szBullet, stPngStats.iXmlEmptyDrawCleaned)
+	} // end:if iXmlEmptyDrawCleaned > 0
+} // end:fnPrintPngSanitizeReport
 
 // ---------------------------------------------------------------------------
 // fnMergeMsPurgeStats adds per-file MS artifact counts from stSrc into pDst.
@@ -1155,7 +1501,8 @@ func fnPrintMsPurgeReport(stStats stMsPurgeStats, bIsDryRun bool) {
 			fmt.Printf("   %s  %s (No MS artifacts required fixing)\n", gstUi.szTreePipe, gstUi.szTreeLast)
 			return
 		} // end:if nothing fixed
-		for _, szFontSummary := range stStats.arrszReplacedFonts {
+		for iFontSumIdx, szFontSummary := range stStats.arrszReplacedFonts {
+			_ = iFontSumIdx
 			fmt.Printf("   %s  %s Font replaced:               %s\n", gstUi.szTreePipe, gstUi.szBullet, szFontSummary)
 		} // end:for stStats.arrszReplacedFonts
 	} // end:if bIsDryRun
@@ -1222,8 +1569,8 @@ func fnCleanManifestFontEntries(abManifestXml []byte) ([]byte, int, bool) {
 } // end:fnCleanManifestFontEntries
 
 // ---------------------------------------------------------------------------
-// fnProcessDocument handles scanning, dry-run display, or actual font and MS
-// Office artifact replacements inside ODF ZIP archives safely and atomically.
+// fnProcessDocument handles scanning, dry-run display, or actual font, MS
+// Office artifact, and PNG stream repairs inside ODF ZIP archives atomically.
 // ---------------------------------------------------------------------------
 func fnProcessDocument(szDocFilePath string) error {
 	szVerifiedDocPath, _, errVerify := fnSafeResolveAndStat(szDocFilePath)
@@ -1252,7 +1599,13 @@ func fnProcessDocument(szDocFilePath string) error {
 	bHasManifestXml := false
 	var arrszEmbeddedFontFiles []string
 
-	for _, pArchiveEntry := range pZipArchiveReader.File {
+	// PNG sanitizer working maps (populated only when gbPngCleanMode is active)
+	var stDocPngStats stPngSanitizeStats
+	mapabSanitizedPngs := make(map[string][]byte)
+	mapbDropMediaPaths := make(map[string]bool)
+
+	for iZipIdx, pArchiveEntry := range pZipArchiveReader.File {
+		_ = iZipIdx
 		if strings.Contains(pArchiveEntry.Name, "..") || strings.HasPrefix(pArchiveEntry.Name, "/") || strings.HasPrefix(pArchiveEntry.Name, "\\") {
 			_ = pZipArchiveReader.Close()
 			return fmt.Errorf("%w: unsafe ZIP entry path '%s'", gerrUntrustedSymlink, pArchiveEntry.Name)
@@ -1288,7 +1641,40 @@ func fnProcessDocument(szDocFilePath string) error {
 			for szDetectedFont := range mapbLocalXmlFonts {
 				mapbDocFontsAll[szDetectedFont] = true
 			} // end:for mapbLocalXmlFonts
+			continue
 		} // end:if mapbTargetXmlNames
+
+		// Inspect embedded media streams when --png / --png-only is enabled
+		if gbPngCleanMode && !pArchiveEntry.FileInfo().IsDir() && !strings.HasSuffix(pArchiveEntry.Name, "/") && fnIsCandidateMediaEntry(pArchiveEntry.Name) {
+			abMediaBytes, errMediaRead := fnReadBoundedZipEntryWithCap(pArchiveEntry, giMaxMediaEntrySizeBytes, "PNG")
+			if errMediaRead != nil {
+				_ = pZipArchiveReader.Close()
+				return errMediaRead
+			} // end:if errMediaRead != nil
+
+			if len(abMediaBytes) == 0 {
+				mapbDropMediaPaths[pArchiveEntry.Name] = true
+				stDocPngStats.iZeroByteStreamsDrop++
+				stDocPngStats.arrszDroppedZeroPics = append(stDocPngStats.arrszDroppedZeroPics, pArchiveEntry.Name)
+				if gbVerboseMode {
+					fnLogVerbose(fmt.Sprintf("Detected 0-byte media stream: %s", pArchiveEntry.Name))
+				} // end:if gbVerboseMode
+				continue
+			} // end:if 0-byte media stream
+
+			abCleanedPng, stSinglePng, bWasPngRepaired := fnSanitizeSinglePngStream(abMediaBytes)
+			if bWasPngRepaired {
+				stSinglePng.arrszRepairedPngs = []string{pArchiveEntry.Name}
+				fnMergePngSanitizeStats(&stDocPngStats, stSinglePng)
+				if gbFixMode {
+					mapabSanitizedPngs[pArchiveEntry.Name] = abCleanedPng
+				} // end:if keep repaired bytes only in fix mode
+				if gbVerboseMode {
+					fnLogVerbose(fmt.Sprintf("Sanitized PNG stream '%s' (missingIEND=%d, strippedICCP=%d)",
+						pArchiveEntry.Name, stSinglePng.iMissingIendFixed, stSinglePng.iIccpChunksStripped))
+				} // end:if gbVerboseMode
+			} // end:if bWasPngRepaired
+		} // end:if gbPngCleanMode media inspection
 	} // end:for pZipArchiveReader.File
 
 	var arrszSortedDocFonts []string
@@ -1298,35 +1684,44 @@ func fnProcessDocument(szDocFilePath string) error {
 	sort.Strings(arrszSortedDocFonts)
 	sort.Strings(arrszEmbeddedFontFiles)
 
-	// Mode 1: Default Mode (List Embedded Fonts)
+	// Mode 1: Default Mode (List Embedded Fonts + Optional PNG Audit)
 	if !gbDryRunMode && !gbFixMode {
 		_ = pZipArchiveReader.Close()
-		if len(arrszSortedDocFonts) == 0 {
-			fmt.Printf("   %s [!] No embedded font declarations found.\n", gstUi.szTreeLast)
-		} else {
-			fmt.Printf("   %s Detected Embedded/Referenced Fonts:\n", gstUi.szTreeBranch)
-			for _, szListedFont := range arrszSortedDocFonts {
-				fmt.Printf("   %s  %s %s\n", gstUi.szTreePipe, gstUi.szBullet, szListedFont)
-			} // end:for arrszSortedDocFonts
-		} // end:if len(arrszSortedDocFonts) == 0
+		if !gbPngOnlyMode {
+			if len(arrszSortedDocFonts) == 0 {
+				fmt.Printf("   %s [!] No embedded font declarations found.\n", gstUi.szTreeLast)
+			} else {
+				fmt.Printf("   %s Detected Embedded/Referenced Fonts:\n", gstUi.szTreeBranch)
+				for iListIdx, szListedFont := range arrszSortedDocFonts {
+					_ = iListIdx
+					fmt.Printf("   %s  %s %s\n", gstUi.szTreePipe, gstUi.szBullet, szListedFont)
+				} // end:for arrszSortedDocFonts
+			} // end:if len(arrszSortedDocFonts) == 0
+		} // end:if !gbPngOnlyMode
+		if gbPngCleanMode {
+			fnPrintPngSanitizeReport(stDocPngStats, true)
+		} // end:if gbPngCleanMode
 		return nil
 	} // end:if Default Mode
 
 	// Mode 2: Dry Run Mode
 	if gbDryRunMode {
 		_ = pZipArchiveReader.Close()
-		fmt.Printf("   %s [DRY-RUN] Projected Font Replacements:\n", gstUi.szTreeBranch)
-		if len(arrszSortedDocFonts) == 0 {
-			fmt.Printf("   %s  %s [!] No fonts detected.\n", gstUi.szTreePipe, gstUi.szTreeLast)
-		} else {
-			for _, szDryFont := range arrszSortedDocFonts {
-				if szMappedReplacement, bRuleExists := fnLookupReplacement(szDryFont, gmapszReplacements); bRuleExists {
-					fmt.Printf("   %s  %s %-25s %s  %s\n", gstUi.szTreePipe, gstUi.szBullet, szDryFont, gstUi.szArrow, szMappedReplacement)
-				} else {
-					fmt.Printf("   %s  %s %-25s %s  (No replacement rule)\n", gstUi.szTreePipe, gstUi.szBullet, szDryFont, gstUi.szArrow)
-				} // end:if bRuleExists
-			} // end:for arrszSortedDocFonts
-		} // end:if len(arrszSortedDocFonts) == 0
+		if !gbPngOnlyMode {
+			fmt.Printf("   %s [DRY-RUN] Projected Font Replacements:\n", gstUi.szTreeBranch)
+			if len(arrszSortedDocFonts) == 0 {
+				fmt.Printf("   %s  %s [!] No fonts detected.\n", gstUi.szTreePipe, gstUi.szTreeLast)
+			} else {
+				for iDryIdx, szDryFont := range arrszSortedDocFonts {
+					_ = iDryIdx
+					if szMappedReplacement, bRuleExists := fnLookupReplacement(szDryFont, gmapszReplacements); bRuleExists {
+						fmt.Printf("   %s  %s %-25s %s  %s\n", gstUi.szTreePipe, gstUi.szBullet, szDryFont, gstUi.szArrow, szMappedReplacement)
+					} else {
+						fmt.Printf("   %s  %s %-25s %s  (No replacement rule)\n", gstUi.szTreePipe, gstUi.szBullet, szDryFont, gstUi.szArrow)
+					} // end:if bRuleExists
+				} // end:for arrszSortedDocFonts
+			} // end:if len(arrszSortedDocFonts) == 0
+		} // end:if !gbPngOnlyMode
 
 		if gbMsFormatMode {
 			var stDryMsStats stMsPurgeStats
@@ -1336,7 +1731,8 @@ func fnProcessDocument(szDocFilePath string) error {
 			} // end:for mapabXmlContents keys
 			sort.Strings(arrszXmlKeys)
 
-			for _, szDryXmlName := range arrszXmlKeys {
+			for iDryXmlIdx, szDryXmlName := range arrszXmlKeys {
+				_ = iDryXmlIdx
 				_, _, stSingleXmlStats := fnPurgeMsXmlFormatting(mapabXmlContents[szDryXmlName])
 				fnMergeMsPurgeStats(&stDryMsStats, stSingleXmlStats)
 			} // end:for arrszXmlKeys
@@ -1351,27 +1747,45 @@ func fnProcessDocument(szDocFilePath string) error {
 
 			fnPrintMsPurgeReport(stDryMsStats, true)
 		} // end:if gbMsFormatMode
+
+		if gbPngCleanMode {
+			if len(mapbDropMediaPaths) > 0 {
+				if bHasManifestXml {
+					_, iDeadManPics, _ := fnCleanSpecificManifestPaths(abManifestRaw, mapbDropMediaPaths)
+					stDocPngStats.iManifestPicsCleaned += iDeadManPics
+				} // end:if bHasManifestXml
+				for szCheckXmlName, abCheckXml := range mapabXmlContents {
+					_ = szCheckXmlName
+					_, iDeadDrawRefs, _ := fnCleanDeadImageHrefsInXml(abCheckXml, mapbDropMediaPaths)
+					stDocPngStats.iXmlEmptyDrawCleaned += iDeadDrawRefs
+				} // end:for mapabXmlContents
+			} // end:if 0-byte pics detected
+			fnPrintPngSanitizeReport(stDocPngStats, true)
+		} // end:if gbPngCleanMode
 		return nil
 	} // end:if gbDryRunMode
 
-	// Mode 3: Fix Mode (Perform actual XML edits & MS binary purges safely)
+	// Mode 3: Fix Mode (Perform actual XML edits, MS purges & PNG repairs safely)
 	if gbFixMode {
 		bAnyArchiveModified := false
-		mapabUpdatedXml := make(map[string][]byte)
+		mapabUpdatedEntries := make(map[string][]byte)
 		var stFixMsStats stMsPurgeStats
 
-		for _, szFixDocFont := range arrszSortedDocFonts {
-			if szTargetFont, bWillReplace := fnLookupReplacement(szFixDocFont, gmapszReplacements); bWillReplace && szTargetFont != szFixDocFont {
-				stFixMsStats.arrszReplacedFonts = append(stFixMsStats.arrszReplacedFonts,
-					fmt.Sprintf("%s %s %s", szFixDocFont, gstUi.szArrow, szTargetFont))
-			} // end:if bWillReplace
-		} // end:for arrszSortedDocFonts
+		if !gbPngOnlyMode {
+			for iFixFontIdx, szFixDocFont := range arrszSortedDocFonts {
+				_ = iFixFontIdx
+				if szTargetFont, bWillReplace := fnLookupReplacement(szFixDocFont, gmapszReplacements); bWillReplace && szTargetFont != szFixDocFont {
+					stFixMsStats.arrszReplacedFonts = append(stFixMsStats.arrszReplacedFonts,
+						fmt.Sprintf("%s %s %s", szFixDocFont, gstUi.szArrow, szTargetFont))
+				} // end:if bWillReplace
+			} // end:for arrszSortedDocFonts
+		} // end:if !gbPngOnlyMode
 
 		for szXmlEntryName, abOriginalXml := range mapabXmlContents {
 			abWorkingXml := abOriginalXml
 			bXmlChanged := false
 
-			if gbMsFormatMode {
+			if gbMsFormatMode && !gbPngOnlyMode {
 				abPurgedXml, bPurgedChanged, stXmlMsStats := fnPurgeMsXmlFormatting(abWorkingXml)
 				fnMergeMsPurgeStats(&stFixMsStats, stXmlMsStats)
 				if bPurgedChanged {
@@ -1383,24 +1797,38 @@ func fnProcessDocument(szDocFilePath string) error {
 				} // end:if bPurgedChanged
 			} // end:if gbMsFormatMode
 
-			mapbScopedFonts := mapFontsPerXml[szXmlEntryName]
-			abReplacedXml, bFontsChanged := fnReplaceFontsInXmlData(abWorkingXml, mapbScopedFonts, gmapszReplacements)
-			if bFontsChanged {
-				abWorkingXml = abReplacedXml
-				bXmlChanged = true
-				if gbVerboseMode {
-					fnLogVerbose(fmt.Sprintf("Modified font references in %s", szXmlEntryName))
-				} // end:if gbVerboseMode
-			} // end:if bFontsChanged
+			if !gbPngOnlyMode {
+				mapbScopedFonts := mapFontsPerXml[szXmlEntryName]
+				abReplacedXml, bFontsChanged := fnReplaceFontsInXmlData(abWorkingXml, mapbScopedFonts, gmapszReplacements)
+				if bFontsChanged {
+					abWorkingXml = abReplacedXml
+					bXmlChanged = true
+					if gbVerboseMode {
+						fnLogVerbose(fmt.Sprintf("Modified font references in %s", szXmlEntryName))
+					} // end:if gbVerboseMode
+				} // end:if bFontsChanged
+			} // end:if !gbPngOnlyMode
 
-			mapabUpdatedXml[szXmlEntryName] = abWorkingXml
+			if gbPngCleanMode && len(mapbDropMediaPaths) > 0 {
+				abDeadCleanedXml, iDeadDraws, bDeadChanged := fnCleanDeadImageHrefsInXml(abWorkingXml, mapbDropMediaPaths)
+				if bDeadChanged {
+					abWorkingXml = abDeadCleanedXml
+					stDocPngStats.iXmlEmptyDrawCleaned += iDeadDraws
+					bXmlChanged = true
+				} // end:if bDeadChanged
+			} // end:if gbPngCleanMode dead href cleanup
+
 			if bXmlChanged {
+				mapabUpdatedEntries[szXmlEntryName] = abWorkingXml
 				bAnyArchiveModified = true
 			} // end:if bXmlChanged
 		} // end:for mapabXmlContents
 
+		abWorkingManifest := abManifestRaw
+		bManifestModified := false
+
 		bDropEmbeddedFontBlobs := false
-		if gbMsFormatMode {
+		if gbMsFormatMode && !gbPngOnlyMode {
 			if len(arrszEmbeddedFontFiles) > 0 {
 				bDropEmbeddedFontBlobs = true
 				bAnyArchiveModified = true
@@ -1408,14 +1836,40 @@ func fnProcessDocument(szDocFilePath string) error {
 			} // end:if embedded font blobs exist
 
 			if bHasManifestXml {
-				abCleanedManifest, iCleanedRefs, bManifestChanged := fnCleanManifestFontEntries(abManifestRaw)
-				if bManifestChanged {
-					mapabUpdatedXml["META-INF/manifest.xml"] = abCleanedManifest
+				abCleanedManifest, iCleanedRefs, bFontManChanged := fnCleanManifestFontEntries(abWorkingManifest)
+				if bFontManChanged {
+					abWorkingManifest = abCleanedManifest
 					stFixMsStats.iManifestEntries += iCleanedRefs
-					bAnyArchiveModified = true
-				} // end:if bManifestChanged
+					bManifestModified = true
+				} // end:if bFontManChanged
 			} // end:if bHasManifestXml
 		} // end:if gbMsFormatMode
+
+		if gbPngCleanMode {
+			if len(mapabSanitizedPngs) > 0 {
+				for szPngEntryName, abPngCleanBytes := range mapabSanitizedPngs {
+					mapabUpdatedEntries[szPngEntryName] = abPngCleanBytes
+				} // end:for mapabSanitizedPngs
+				bAnyArchiveModified = true
+			} // end:if sanitized PNGs exist
+
+			if len(mapbDropMediaPaths) > 0 {
+				bAnyArchiveModified = true
+				if bHasManifestXml {
+					abPicCleanedMan, iDeadPicRefs, bPicManChanged := fnCleanSpecificManifestPaths(abWorkingManifest, mapbDropMediaPaths)
+					if bPicManChanged {
+						abWorkingManifest = abPicCleanedMan
+						stDocPngStats.iManifestPicsCleaned += iDeadPicRefs
+						bManifestModified = true
+					} // end:if bPicManChanged
+				} // end:if bHasManifestXml
+			} // end:if dropped 0-byte media entries
+		} // end:if gbPngCleanMode
+
+		if bManifestModified {
+			mapabUpdatedEntries["META-INF/manifest.xml"] = abWorkingManifest
+			bAnyArchiveModified = true
+		} // end:if bManifestModified
 
 		if !bAnyArchiveModified {
 			_ = pZipArchiveReader.Close()
@@ -1433,16 +1887,20 @@ func fnProcessDocument(szDocFilePath string) error {
 			fmt.Printf("   %s %sCreated backup: %s\n", gstUi.szTreeBranch, gstUi.szPackageIcon, szBackupFilePath)
 		} // end:if !gbNoBackupMode
 
-		errRebuild := fnRebuildZipArchive(szVerifiedDocPath, pZipArchiveReader, mapabUpdatedXml, bDropEmbeddedFontBlobs)
+		errRebuild := fnRebuildZipArchive(szVerifiedDocPath, pZipArchiveReader, mapabUpdatedEntries, bDropEmbeddedFontBlobs, mapbDropMediaPaths)
 		if errRebuild != nil {
 			return fmt.Errorf("failed during archive rebuild: %w", errRebuild)
 		} // end:if errRebuild != nil
 
-		if gbMsFormatMode {
+		if gbMsFormatMode && !gbPngOnlyMode {
 			fnPrintMsPurgeReport(stFixMsStats, false)
 		} // end:if gbMsFormatMode
 
-		fmt.Printf("   %s %sSuccessfully updated font references & purged MS formatting!\n", gstUi.szTreeLast, gstUi.szCheckIcon)
+		if gbPngCleanMode {
+			fnPrintPngSanitizeReport(stDocPngStats, false)
+		} // end:if gbPngCleanMode
+
+		fmt.Printf("   %s %sSuccessfully updated ODF archive!\n", gstUi.szTreeLast, gstUi.szCheckIcon)
 	} // end:if gbFixMode
 
 	return nil
@@ -1600,7 +2058,8 @@ func fnGetMsFontFallback(szLowerFontName string) (string, bool) {
 		"franklin gothic", "century gothic", "comic sans",
 		"ms sans", "ms serif", "impact",
 	}
-	for _, szSubToken := range arrszMsPropSubstrings {
+	for iTokenIdx, szSubToken := range arrszMsPropSubstrings {
+		_ = iTokenIdx
 		if strings.Contains(szLowerFontName, szSubToken) {
 			return gszMasterProp, true
 		} // end:if strings.Contains
@@ -1615,14 +2074,16 @@ func fnGetMsFontFallback(szLowerFontName string) (string, bool) {
 // ---------------------------------------------------------------------------
 func fnExtractFontsFromXml(abXmlData []byte, mapbTargetFontSet map[string]bool) {
 	arrabMatchesFace := gpRegexFontFace.FindAllSubmatch(abXmlData, -1)
-	for _, arrabSingleFace := range arrabMatchesFace {
+	for iFaceIdx, arrabSingleFace := range arrabMatchesFace {
+		_ = iFaceIdx
 		if len(arrabSingleFace) > 1 {
 			fnAddFontToMap(string(arrabSingleFace[1]), mapbTargetFontSet)
 		} // end:if len(arrabSingleFace) > 1
 	} // end:for arrabMatchesFace
 
 	arrabMatchesFamily := gpRegexFontFamily.FindAllSubmatch(abXmlData, -1)
-	for _, arrabSingleFamily := range arrabMatchesFamily {
+	for iFamIdx, arrabSingleFamily := range arrabMatchesFamily {
+		_ = iFamIdx
 		if len(arrabSingleFamily) > 1 {
 			fnAddFontToMap(string(arrabSingleFamily[1]), mapbTargetFontSet)
 		} // end:if len(arrabSingleFamily) > 1
@@ -1635,7 +2096,8 @@ func fnExtractFontsFromXml(abXmlData []byte, mapbTargetFontSet map[string]bool) 
 // ---------------------------------------------------------------------------
 func fnAddFontToMap(szRawFontStack string, mapbFontSet map[string]bool) {
 	arrszFontStackParts := strings.Split(szRawFontStack, ",")
-	for _, szStackToken := range arrszFontStackParts {
+	for iStackPartIdx, szStackToken := range arrszFontStackParts {
+		_ = iStackPartIdx
 		szCleanToken := fnCleanFontName(szStackToken)
 		szBaseToken := fnGetBaseFontName(szCleanToken)
 		if szBaseToken != "" {
@@ -1675,7 +2137,8 @@ func fnReplaceFontsInXmlData(abXmlInput []byte, mapbExtractedFonts map[string]bo
 		arrszUpdatedStack := make([]string, 0, len(arrszStackItems))
 		mapbSeenInStack := make(map[string]bool)
 
-		for _, szSingleStackItem := range arrszStackItems {
+		for iItemIdx, szSingleStackItem := range arrszStackItems {
+			_ = iItemIdx
 			szCleanItem := fnCleanFontName(szSingleStackItem)
 			szBaseItem := fnGetBaseFontName(szCleanItem)
 			szFinalItem := szBaseItem
@@ -1721,8 +2184,10 @@ func fnReplaceFontsInXmlData(abXmlInput []byte, mapbExtractedFonts map[string]bo
 			fmt.Sprintf("\"%s\"", szSourceFont),
 		}
 
-		for _, szTargetAttrName := range arrszFontAttributes {
-			for _, szSourceVariant := range arrszFontVariants {
+		for iAttrIdx, szTargetAttrName := range arrszFontAttributes {
+			_ = iAttrIdx
+			for iVarIdx, szSourceVariant := range arrszFontVariants {
+				_ = iVarIdx
 				szOldAttrPair := fmt.Sprintf(`%s="%s"`, szTargetAttrName, szSourceVariant)
 				szNewAttrPair := fmt.Sprintf(`%s="%s"`, szTargetAttrName, szSafeRepl)
 
@@ -1734,11 +2199,11 @@ func fnReplaceFontsInXmlData(abXmlInput []byte, mapbExtractedFonts map[string]bo
 		} // end:for arrszFontAttributes
 	} // end:for mapbExtractedFonts
 
-	abRebuiltManifest, bManifestChanged := fnDeduplicateFontFaceDecls([]byte(szXmlContent), mapbExtractedFonts, mapszRules)
-	if bManifestChanged {
-		szXmlContent = string(abRebuiltManifest)
+	abRebuiltDecls, bDeclsChanged := fnDeduplicateFontFaceDecls([]byte(szXmlContent), mapbExtractedFonts, mapszRules)
+	if bDeclsChanged {
+		szXmlContent = string(abRebuiltDecls)
 		bAnyReplacementDone = true
-	} // end:if bManifestChanged
+	} // end:if bDeclsChanged
 
 	return []byte(szXmlContent), bAnyReplacementDone
 } // end:fnReplaceFontsInXmlData
@@ -1773,7 +2238,8 @@ func fnDeduplicateFontFaceDecls(abXmlBytes []byte, mapbScopedFonts map[string]bo
 
 	var sbDeclsBuilder strings.Builder
 	sbDeclsBuilder.WriteString("<office:font-face-decls>\n")
-	for _, szDeclFont := range arrszSortedDeclFonts {
+	for iDeclIdx, szDeclFont := range arrszSortedDeclFonts {
+		_ = iDeclIdx
 		szEscapedDeclFont := fnEscapeXmlAttr(szDeclFont)
 		sbDeclsBuilder.WriteString(fmt.Sprintf(`    <style:font-face style:name="%s" svg:font-family="%s"/>`+"\n", szEscapedDeclFont, szEscapedDeclFont))
 	} // end:for arrszSortedDeclFonts
@@ -1819,10 +2285,10 @@ func fnRemapMsPuaCharacters(szXmlInput string) (string, int) {
 		if errParseHex != nil {
 			return szHexEntity
 		} // end:if errParseHex != nil
-		if rMapped, bConverted := fnTranslateSinglePuaRune(rune(u64Code)); bConverted {
+		if rMappedHex, bConvertedHex := fnTranslateSinglePuaRune(rune(u64Code)); bConvertedHex {
 			iRemappedCount++
-			return string(rMapped)
-		} // end:if bConverted
+			return string(rMappedHex)
+		} // end:if bConvertedHex
 		return szHexEntity
 	})
 
@@ -1835,16 +2301,17 @@ func fnRemapMsPuaCharacters(szXmlInput string) (string, int) {
 		if errParseDec != nil || u64Dec < 0xF000 || u64Dec > 0xF0FF {
 			return szDecEntity
 		} // end:if outside range
-		if rMapped, bConverted := fnTranslateSinglePuaRune(rune(u64Dec)); bConverted {
+		if rMappedDec, bConvertedDec := fnTranslateSinglePuaRune(rune(u64Dec)); bConvertedDec {
 			iRemappedCount++
-			return string(rMapped)
-		} // end:if bConverted
+			return string(rMappedDec)
+		} // end:if bConvertedDec
 		return szDecEntity
 	})
 
 	var sbOut strings.Builder
 	sbOut.Grow(len(szAfterDec))
-	for _, rCurrent := range szAfterDec {
+	for iRuneBytePos, rCurrent := range szAfterDec {
+		_ = iRuneBytePos
 		if rReplacement, bWasPua := fnTranslateSinglePuaRune(rCurrent); bWasPua {
 			iRemappedCount++
 			sbOut.WriteRune(rReplacement)
@@ -1858,8 +2325,8 @@ func fnRemapMsPuaCharacters(szXmlInput string) (string, int) {
 
 // ---------------------------------------------------------------------------
 // fnPurgeMsXmlFormatting safely removes mso-* CSS styles, MS leaf metadata,
-// Word RSIDs, single _GoBack bookmarks, Normal.dotm template links, MS
-// <meta:generator> tags, <svg:font-face-src> blocks, resets EmbedFonts* to
+// Word RSIDs, single _GoBack bookmarks, Normal.dotm/.potx/.xltx template links,
+// MS <meta:generator> tags, <svg:font-face-src> blocks, resets EmbedFonts* to
 // false in settings.xml, and remaps MS PUA symbols without breaking XML trees.
 // ---------------------------------------------------------------------------
 func fnPurgeMsXmlFormatting(abXmlBytes []byte) ([]byte, bool, stMsPurgeStats) {
@@ -1943,8 +2410,10 @@ func fnPurgeMsXmlFormatting(abXmlBytes []byte) ([]byte, bool, stMsPurgeStats) {
 // - 'mimetype' uses CreateRaw with Flags=0 (NO 0x08 Data Descriptor!),
 //   Method=Store, Extra=nil, and precomputed CRC32 + Size in the local header!
 // - Zero-byte directory entries ('.../') also use CreateRaw with Flags=0.
+// - Repaired PNG streams use CreateRaw with Method=Store and exact CRC32 (since
+//   PNG IDAT payloads are already zlib-compressed, Store avoids double-Deflate!).
 // ---------------------------------------------------------------------------
-func fnWriteSingleZipEntry(pNewZipWriter *zip.Writer, pOldEntry *zip.File, mapabUpdatedXmlFiles map[string][]byte) error {
+func fnWriteSingleZipEntry(pNewZipWriter *zip.Writer, pOldEntry *zip.File, mapabUpdatedEntries map[string][]byte) error {
 	if pOldEntry.Name == "mimetype" {
 		pMimeStream, errOpenMime := pOldEntry.Open()
 		if errOpenMime != nil {
@@ -1993,8 +2462,31 @@ func fnWriteSingleZipEntry(pNewZipWriter *zip.Writer, pOldEntry *zip.File, mapab
 		return errDirRaw
 	} // end:if directory entry
 
-	// Modified XML entries -> recompress cleanly with Deflate
-	if abModifiedXml, bHasUpdate := mapabUpdatedXmlFiles[pOldEntry.Name]; bHasUpdate {
+	// Modified XML or sanitized PNG entries
+	if abModifiedPayload, bHasUpdate := mapabUpdatedEntries[pOldEntry.Name]; bHasUpdate {
+		// Sanitized PNG streams are already zlib-compressed inside IDAT chunks;
+		// storing them via CreateRaw with Flags=0 & precomputed CRC32 matches
+		// LibreOffice's native Pictures/*.png storage and maximizes speed!
+		if bytes.HasPrefix(abModifiedPayload, gabPngMagicSignature) {
+			u32PngCrc := crc32.ChecksumIEEE(abModifiedPayload)
+			u64PngLen := uint64(len(abModifiedPayload))
+			pPngHeader := &zip.FileHeader{
+				Name:               pOldEntry.Name,
+				Method:             zip.Store,
+				Flags:              0,
+				Modified:           pOldEntry.Modified,
+				CRC32:              u32PngCrc,
+				CompressedSize64:   u64PngLen,
+				UncompressedSize64: u64PngLen,
+			}
+			pPngRawWriter, errPngRaw := pNewZipWriter.CreateRaw(pPngHeader)
+			if errPngRaw != nil {
+				return errPngRaw
+			} // end:if errPngRaw != nil
+			_, errWritePng := pPngRawWriter.Write(abModifiedPayload)
+			return errWritePng
+		} // end:if updated binary is PNG
+
 		pXmlHeader := &zip.FileHeader{
 			Name:     pOldEntry.Name,
 			Method:   zip.Deflate,
@@ -2004,7 +2496,7 @@ func fnWriteSingleZipEntry(pNewZipWriter *zip.Writer, pOldEntry *zip.File, mapab
 		if errCreateXml != nil {
 			return errCreateXml
 		} // end:if errCreateXml != nil
-		_, errWriteUpdated := pEntryWriter.Write(abModifiedXml)
+		_, errWriteUpdated := pEntryWriter.Write(abModifiedPayload)
 		return errWriteUpdated
 	} // end:if bHasUpdate
 
@@ -2029,9 +2521,16 @@ func fnWriteSingleZipEntry(pNewZipWriter *zip.Writer, pOldEntry *zip.File, mapab
 // ---------------------------------------------------------------------------
 // fnRebuildZipArchive writes the updated ODF archive to an unpredictable temp
 // file, guarantees 'mimetype' is written first via CreateRaw without 0x08 data
-// descriptors, strips Fonts/* blobs when requested, and replaces atomically.
+// descriptors, strips Fonts/* and 0-byte media blobs when requested, and
+// replaces the target document atomically.
 // ---------------------------------------------------------------------------
-func fnRebuildZipArchive(szTargetDocPath string, pOldZipReader *zip.ReadCloser, mapabUpdatedXmlFiles map[string][]byte, bStripEmbeddedFonts bool) error {
+func fnRebuildZipArchive(
+	szTargetDocPath string,
+	pOldZipReader *zip.ReadCloser,
+	mapabUpdatedEntries map[string][]byte,
+	bStripEmbeddedFonts bool,
+	mapbDroppedMedia map[string]bool,
+) error {
 	szTargetDir := filepath.Dir(szTargetDocPath)
 	szTargetBase := filepath.Base(szTargetDocPath)
 
@@ -2054,9 +2553,10 @@ func fnRebuildZipArchive(szTargetDocPath string, pOldZipReader *zip.ReadCloser, 
 	pNewZipWriter := zip.NewWriter(pTempZipFile)
 
 	// Pass 1: OASIS ODF requires 'mimetype' to be the very first entry in the ZIP
-	for _, pFirstPassEntry := range pOldZipReader.File {
+	for iPass1Idx, pFirstPassEntry := range pOldZipReader.File {
+		_ = iPass1Idx
 		if pFirstPassEntry.Name == "mimetype" {
-			if errMime := fnWriteSingleZipEntry(pNewZipWriter, pFirstPassEntry, mapabUpdatedXmlFiles); errMime != nil {
+			if errMime := fnWriteSingleZipEntry(pNewZipWriter, pFirstPassEntry, mapabUpdatedEntries); errMime != nil {
 				fnCleanupTemp()
 				return errMime
 			} // end:if errMime != nil
@@ -2064,8 +2564,9 @@ func fnRebuildZipArchive(szTargetDocPath string, pOldZipReader *zip.ReadCloser, 
 		} // end:if mimetype
 	} // end:for Pass 1
 
-	// Pass 2: Write all remaining ODF entries (excluding 'mimetype' and stripped Fonts/*)
-	for _, pOldEntry := range pOldZipReader.File {
+	// Pass 2: Write all remaining ODF entries (excluding 'mimetype', stripped Fonts/*, and 0-byte media)
+	for iPass2Idx, pOldEntry := range pOldZipReader.File {
+		_ = iPass2Idx
 		if pOldEntry.Name == "mimetype" {
 			continue
 		} // end:if already written in Pass 1
@@ -2074,7 +2575,11 @@ func fnRebuildZipArchive(szTargetDocPath string, pOldZipReader *zip.ReadCloser, 
 			continue
 		} // end:if bStripEmbeddedFonts
 
-		if errWriteEntry := fnWriteSingleZipEntry(pNewZipWriter, pOldEntry, mapabUpdatedXmlFiles); errWriteEntry != nil {
+		if len(mapbDroppedMedia) > 0 && mapbDroppedMedia[pOldEntry.Name] {
+			continue
+		} // end:if dropped 0-byte media stream
+
+		if errWriteEntry := fnWriteSingleZipEntry(pNewZipWriter, pOldEntry, mapabUpdatedEntries); errWriteEntry != nil {
 			fnCleanupTemp()
 			return errWriteEntry
 		} // end:if errWriteEntry != nil
@@ -2152,7 +2657,7 @@ func fnFormatVersionInfo() string {
 	return fmt.Sprintf("\nBuild target:    [%s.%s (%s.%s)]\nBuild ID:        [%s]\nGithub Version:  [%s]\n",
 		runtime.GOOS, runtime.GOARCH, runtime.Compiler, runtime.Version(),
 		gszAppVersion,
-		"1.0.6",  	// _VERSIONSNUMBER_   for verinc & Makefile
+		"2.0.1", // _VERSIONSNUMBER_   for verinc & Makefile
 	)
 } // end:fnFormatVersionInfo
 
@@ -2172,10 +2677,10 @@ func fnPrintHelp() {
 [!] %sLibreOffice Font Replacement Tool v%s
 
 PURPOSE:
-  Scans, inspects, and performs direct batch font replacements across LibreOffice
-  documents (.odt, .ods, .odp, .odg, .ott, .ots, .otp). Modifications are made
-  permanently inside document XML structures (content.xml, styles.xml, meta.xml,
-  settings.xml) while preserving strict OASIS ODF 1.2/1.3 'mimetype' headers.
+  Scans, inspects, and performs direct batch font replacements, MS Office remnant
+  purging, and lossless PNG stream repairs across LibreOffice documents
+  (.odt, .ods, .odp, .odg, .ott, .ots, .otp). Modifications are made permanently
+  inside ODF archives while preserving strict OASIS ODF 1.2/1.3 'mimetype' headers.
 
 USAGE:
   lofr [OPTIONS] [DIRECTORY_OR_FILE_PATH...]
@@ -2187,18 +2692,25 @@ OPTIONS:
   -w, --writeini            Write initial default 'lofr.ini' configuration file.
   -i, --ini <path>          Specify custom INI file path (overrides default search order).
   -m, --ms                  Purge Microsoft Office fonts, theme tokens (+mn-*), mso-* CSS,
-                            PUA symbols, Word RSIDs/_GoBack, Normal.dotm/generator tags,
+                            PUA symbols, Word RSIDs/_GoBack, Normal.dotm/.potx/.xltx links,
                             disable EmbedFonts flags, and strip embedded Fonts/* blobs.
   -s, --suse                Use 'suse.ini' (searched in ~/src/go/lofr/suse.ini and in
                             the lofr executable directory) and enable MS purge mode.
+  --png                     Losslessly repair embedded PNG streams in Pictures/* and
+                            Thumbnails/*: append missing 12-byte IEND trailers (fixes
+                            'libpng error: Stream read: no data read from the stream.'),
+                            strip corrupt/duplicate Photoshop iCCP sRGB chunks, and drop
+                            0-byte dead media streams.
+  --png-only                Run '--png' lossless PNG stream repairs WITHOUT modifying
+                            any document font declarations.
   -p, --plain, --ascii      Force plain 7-bit ASCII output (automatic when piped to less).
   --emoji                   Force Unicode emojis & box-drawing even when piped.
   -n, --nobackup, --no-backup
                             Skip creation of .bak backup files before modifying documents.
   -l, --logfile <path>      Write audit events and symlink refusal notices to <path>.
-  --dry                     Dry-run mode: Scan fonts (and MS items with -m) without
+  --dry                     Dry-run mode: Scan fonts ( plus -m / --png items) without
                             modifying any files.
-  --fix                     Fix mode: Apply font replacements (and MS purges with -m)
+  --fix                     Fix mode: Apply font replacements (and -m / --png repairs)
                             permanently in document files.
 
 SECURITY & SYMLINK POLICY:
@@ -2208,16 +2720,17 @@ SECURITY & SYMLINK POLICY:
   "refusing to follow a symlink owned by an untrusted user".
 
 EXIT CODES (Unique OS Return Codes):
-  0 : giExitSuccess     - Process completed successfully.
-  1 : giExitErrGeneral  - General operational failure or one/more files failed processing.
-  2 : giExitErrArgs     - Invalid, missing, or conflicting command-line arguments.
-  3 : giExitErrIni      - Configuration / INI file missing or parsing error.
-  4 : giExitErrIO       - File system scan, read/write, or ZIP archive I/O error.
-  5 : giExitErrNoFiles  - No matching LibreOffice documents found.
-  6 : giExitErrWriteIni - Failed writing default 'lofr.ini' configuration file.
-  7 : giExitErrHomeDir  - Failed determining user home directory.
-  8 : giExitErrSecurity - Security violation (untrusted symlink, ZIP bomb, path traversal).
-  9 : giExitErrLogFile  - Failed opening or writing specified audit log file.
+   0 : giExitSuccess     - Process completed successfully.
+   1 : giExitErrGeneral  - General operational failure or one/more files failed processing.
+   2 : giExitErrArgs     - Invalid, missing, or conflicting command-line arguments.
+   3 : giExitErrIni      - Configuration / INI file missing or parsing error.
+   4 : giExitErrIO       - File system scan, read/write, or ZIP archive I/O error.
+   5 : giExitErrNoFiles  - No matching LibreOffice documents found.
+   6 : giExitErrWriteIni - Failed writing default 'lofr.ini' configuration file.
+   7 : giExitErrHomeDir  - Failed determining user home directory.
+   8 : giExitErrSecurity - Security violation (untrusted symlink, ZIP bomb, path traversal).
+   9 : giExitErrLogFile  - Failed opening or writing specified audit log file.
+  10 : giExitErrPng      - Embedded PNG media stream exceeded safety cap (128 MiB).
 `, gstUi.szBulbIcon, gszAppVersion)
 	fmt.Println(szHelpDocument)
 } // end:fnPrintHelp
