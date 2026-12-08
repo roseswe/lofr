@@ -13,3 +13,4 @@ build/
 *.orig
 coverage.out
 tools/check_odf_png.go
+.vscode/settings.json

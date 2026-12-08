@@ -2,9 +2,8 @@
 
 If there are uncommitted changes in your working tree, use **`make commit MSG="..."`** (or **`make bump`** if you also want to increment the version in `lofr.go` at the same time).
 
-* **`make commit MSG="your message"`** — stages everything (`git add -A`) and commits with your `Signed-off-by:` trailer, without changing the version number.
+* **`make commit MSG="your message"`** — commits/stages everything (`git add -A`) and commits with your `Signed-off-by:` trailer, without changing the version number.
 * **`make bump`** — increments the version via `verinc -v lofr.go`, stages everything, and commits with `Signed-off-by:` (`Bump version to v...`).
-
 
 
 Then follow up with:

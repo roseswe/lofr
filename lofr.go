@@ -1,5 +1,5 @@
 /*
- * $Header: /home/cvs/src/go/lofr/lofr.go,v 1.18 2026/12/03 16:27:10 ralph Exp $
+ * $Header: /home/cvs/src/go/lofr/lofr.go,v 1.20 2026/12/04 08:36:05 ralph Exp $
  * -----------------------------------------------------------------------------
  * Go (Golang) program with English output. It must run on Linux, macOS,
  * ARM, and Windows 32/64-bit architectures without external C CGO dependencies.
@@ -100,8 +100,8 @@ import (
 
 // Global Constants & Versioning (Hungarian 'g' prefix for global scope)
 const (
-	// Version comes from CVS $Id: lofr.go,v 1.18 2026/12/03 16:27:10 ralph Exp $ keyword; keep untouched inside program logic
-	gszAppVersion          string = "@(#) $Id: lofr.go,v 1.18 2026/12/03 16:27:10 ralph Exp $"
+	// Version comes from CVS $Id: lofr.go,v 1.20 2026/12/04 08:36:05 ralph Exp $ keyword; keep untouched inside program logic
+	gszAppVersion          string = "@(#) $Id: lofr.go,v 1.20 2026/12/04 08:36:05 ralph Exp $"
 	gszDefaultIniFilename  string = "lofr.ini"
 	gszSuseIniFilename     string = "suse.ini"
 	gszUntrustedSymlinkMsg string = "refusing to follow a symlink owned by an untrusted user"
@@ -193,7 +193,7 @@ type stUiGlyphs struct {
 } // end:stUiGlyphs
 
 // Default template for 'lofr.ini' (includes Office 365 Cloud, CJK & legacy aliases)
-const gszDefaultIniContent string = `; @(#) $Id: lofr.go,v 1.18 2026/12/03 16:27:10 ralph Exp $
+const gszDefaultIniContent string = `; @(#) $Id: lofr.go,v 1.20 2026/12/04 08:36:05 ralph Exp $
 ; ===============================================================================
 ; SUSE Font Replacements Matrix
 ; ===============================================================================
@@ -547,6 +547,12 @@ func fnConfigureOutputGlyphs() {
 // ---------------------------------------------------------------------------
 // main orchestrates CLI flag parsing, TTY output setup, INI loading, document
 // discovery, batch ODF processing, and exits with documented exit codes.
+//  _        __                           _
+// | | ___  / _|_ __      _ __ ___   __ _(_)_ __
+// | |/ _ \| |_| '__|____| '_ ` _ \ / _` | | '_ \
+// | | (_) |  _| | |_____| | | | | | (_| | | | | |
+// |_|\___/|_| |_|       |_| |_| |_|\__,_|_|_| |_|
+//
 // ---------------------------------------------------------------------------
 func main() {
 	iArgExitCode := fnParseCommandLineArgs()
@@ -582,7 +588,7 @@ func main() {
 		os.Exit(giExitSuccess)
 	} // end:if gbWriteIniMode
 
-	fnLogInfo(gstUi.szDocIcon + "Starting LibreOffice Font Replacement Utility v" + gszAppVersion)
+	fnLogInfo(gstUi.szDocIcon + "Starting LibreOffice Font Replacement Tool v" + gszAppVersion)
 
 	if !gbPngOnlyMode {
 		var errLoadIni error
@@ -2657,7 +2663,7 @@ func fnFormatVersionInfo() string {
 	return fmt.Sprintf("\nBuild target:    [%s.%s (%s.%s)]\nBuild ID:        [%s]\nGithub Version:  [%s]\n",
 		runtime.GOOS, runtime.GOARCH, runtime.Compiler, runtime.Version(),
 		gszAppVersion,
-		"2.0.1", // _VERSIONSNUMBER_   for verinc & Makefile
+		"2.0.2", // _VERSIONSNUMBER_   for verinc & Makefile
 	)
 } // end:fnFormatVersionInfo
 
@@ -2674,7 +2680,7 @@ func fnPrintVersion() {
 // ---------------------------------------------------------------------------
 func fnPrintHelp() {
 	szHelpDocument := fmt.Sprintf(`
-[!] %sLibreOffice Font Replacement Tool v%s
+[!] %sLibreOffice Font Replacement Tool
 
 PURPOSE:
   Scans, inspects, and performs direct batch font replacements, MS Office remnant
@@ -2731,6 +2737,7 @@ EXIT CODES (Unique OS Return Codes):
    8 : giExitErrSecurity - Security violation (untrusted symlink, ZIP bomb, path traversal).
    9 : giExitErrLogFile  - Failed opening or writing specified audit log file.
   10 : giExitErrPng      - Embedded PNG media stream exceeded safety cap (128 MiB).
-`, gstUi.szBulbIcon, gszAppVersion)
+`, gstUi.szBulbIcon) //, gszAppVersion)
+
 	fmt.Println(szHelpDocument)
 } // end:fnPrintHelp
